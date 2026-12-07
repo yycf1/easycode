@@ -15,7 +15,7 @@ Agent 有四工具（read/bash/edit/write），其中 **bash 是唯一的任意�
 | `--tmpfs /tmp:rw,noexec,nosuid,size=64m` | 落盘再执行 | /tmp 可写但不可执行，且限 64m，写脚本提权这条路堵死 |
 | `--cap-drop ALL` | 特权调用 | 丢弃全部 Linux capabilities，无 mount / ptrace 等能力 |
 | `--security-opt no-new-privileges` | 提权 | 即使有 suid 二进制也无法获得更多权限 |
-| `--user 10001:10001` | 以 root 作恶 | 非 root 运行（镜像里也只建了 10001 用户） |
+| `--user`（Windows `10001:10001`；POSIX 宿主 `uid:gid`） | 以 root 作恶 | 非 root 运行；Linux 上以宿主用户身份运行，容器写出的文件属主是宿主用户，能改能删 |
 | `--cpus 1` / `--memory 512m` / `--pids-limit 64` | 资源耗尽 | 死循环烧 CPU、吃内存、fork 炸弹都被封顶 |
 | `--pull never` | 隐式联网拉镜像 | 绝不联网拉镜像；镜像必须由操作员预先构建 |
 | `--rm` + `finally: docker rm -f` | 残留容器 | 超时/取消后强制清理（finally 兜底，取消杀掉 docker client 也能清干净） |
@@ -44,6 +44,8 @@ bind mount 的写入落在宿主机（uid 10001）。所以容器能改工作区
 - 工作区可写意味着容器内代码可以改用户文件——这是通用编程 agent 的本职（pi 语义）；
   历史可回放靠会话事件流，文件安全靠用户自己的版本控制。
 - LocalRunner 仅限可信目录且需显式开启；本地执行的密钥过滤是环境变量级的，不防进程内读取。
+- POSIX 上容器以宿主 `uid:gid` 运行（root 仍用镜像内置的 10001），仍是非 root；这样容器
+  写出的工作区文件属主是宿主用户，用户自己能改能删（Windows 没有 `os.getuid`，沿用 `10001:10001`）。
 
 ## 亲手验证三个失败（学习实验）
 

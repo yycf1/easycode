@@ -31,7 +31,11 @@ def test_docker_command_run_keeps_hardening_and_writable_mount(tmp_path):
     argv = DockerRunner.command_run(tmp_path, "echo hi", "easycode-python:latest", "cmd-x")
     assert argv[argv.index("--network") + 1] == "none"
     assert "--read-only" in argv
-    assert argv[argv.index("--user") + 1] == "10001:10001"
+    if os.name == "nt":
+        expected_user = "10001:10001"  # Windows 没有 os.getuid，沿用镜像内置用户
+    else:
+        expected_user = "10001:10001" if os.getuid() == 0 else f"{os.getuid()}:{os.getgid()}"
+    assert argv[argv.index("--user") + 1] == expected_user
     assert "--cap-drop" in argv and "--pids-limit" in argv
     mount = argv[argv.index("--mount") + 1]
     assert "type=bind" in mount and "readonly" not in mount
@@ -61,7 +65,13 @@ def _docker_ready():
     try:
         probe = subprocess.run([DOCKER_BIN, "info", "--format", "{{.ServerVersion}}"],
                                capture_output=True, timeout=20)
-        return probe.returncode == 0
+        if probe.returncode != 0:
+            return False
+        # 容器用例依赖 easycode-python:latest（运行参数是 --pull never，不会现拉镜像）；
+        # 引擎可用但镜像没构建（如 CI 的普通 tests 作业）时同样跳过。
+        image = subprocess.run([DOCKER_BIN, "image", "inspect", "easycode-python:latest"],
+                               capture_output=True, timeout=20)
+        return image.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 

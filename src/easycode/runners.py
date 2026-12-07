@@ -94,12 +94,19 @@ class DockerRunner:
 
         --read-only only locks the container's root filesystem; the bind mount stays writable
         (verified on Windows/9p: uid 10001 writes land on the host, root-fs writes are refused).
+        POSIX 上容器以宿主 uid:gid 运行（root 仍用镜像内置的 10001）——这样容器写出的
+        工作区文件属主是宿主用户，用户自己能改能删；仍是非 root。
         The workspace is the user's real directory — the agent may wreck it, history is in
         the session store, files are under the user's own version control.
         """
+        if os.name == "nt":
+            user = "10001:10001"  # Windows 没有 os.getuid，沿用镜像内置用户
+        else:
+            uid, gid = os.getuid(), os.getgid()
+            user = "10001:10001" if uid == 0 else f"{uid}:{gid}"
         return ["docker", "run", "--rm", "--pull", "never", "--name", name, "--network", "none",
                 "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                "--user", "10001:10001", "--cpus", "1", "--memory", "512m", "--pids-limit", "64",
+                "--user", user, "--cpus", "1", "--memory", "512m", "--pids-limit", "64",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
                 "--mount", f"type=bind,source={workspace.resolve()},target=/workspace",
                 "--workdir", "/workspace", "--env", "PYTHONDONTWRITEBYTECODE=1",

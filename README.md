@@ -76,7 +76,7 @@ CSV 逐轮给出：上下文字符数与估算 token、prompt/completion token �
 | `--read-only` | 开 | 容器根文件系统只读；工作目录是 bind mount，保持可写 |
 | `--cap-drop` | `ALL` | 丢掉全部 capability |
 | `--security-opt` | `no-new-privileges` | 禁止提权 |
-| `--user` | `10001:10001` | 非 root；Windows/9p 上实测写入正常落在宿主机 |
+| `--user` | Windows `10001:10001`；POSIX 宿主 `uid:gid` | 非 root；Linux 上以宿主用户身份运行，容器写出的文件属主是宿主用户，自己能改能删 |
 | `--cpus` / `--memory` | `1` / `512m` | 一条死循环命令不能拖垮机器 |
 | `--pids-limit` | `64` | 挡住 fork 炸弹式的进程爆炸 |
 | `--tmpfs /tmp` | `rw,noexec,nosuid,size=64m` | 需要临时空间，但不给可执行权限 |

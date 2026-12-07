@@ -185,10 +185,15 @@ async function refreshSessions() {
 
 /* ---------- 危险命令确认卡（P3：不点头就不执行） ---------- */
 function approveCardHTML(data) {
-  const kind = data.kind === 'bash' ? '这条命令被判定为危险操作' : '这一步需要你确认';
+  const kind = data.kind === 'bash'
+    ? '这条命令被判定为危险操作'
+    : (data.kind === 'write' ? '它想改一个默认只读的文件' : '这一步需要你确认');
+  const extra = data.kind === 'write'
+    ? '允许后，这一轮里它再改这个文件就不会再问了。'
+    : '';
   return `<b>${escape(kind)}</b><div class="ap-detail mono">${escape(data.detail || '')}</div>` +
     `<div class="ap-actions"><button class="ap-yes">允许执行</button><button class="ap-no">拒绝</button></div>` +
-    `<div class="ap-note">${escape(String(data.timeout || 60))} 秒内不选，按拒绝处理；拒绝后它会换个做法。</div>`;
+    `<div class="ap-note">${extra}${escape(String(data.timeout || 60))} 秒内不选，按拒绝处理；拒绝后它会换个做法。</div>`;
 }
 function appendApproval(data) {
   const node = addNode(approveCardHTML(data), 'event approval-card');

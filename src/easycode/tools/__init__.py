@@ -19,6 +19,7 @@ class ToolContext:
     approve: Callable[[str, str], bool] | None = None   # (kind, detail) -> 用户是否点头（P3）
     written: list[str] = field(default_factory=list)     # 本会话写过的相对路径（diff 边界用）
     denied: list[str] = field(default_factory=list)      # 被策略拒写的路径
+    approved: list[str] = field(default_factory=list)    # 本轮经用户同意写过的只读路径（去重、保持顺序）
     protected: tuple[str, ...] | None = None             # 覆盖默认只读名单；None = 用 policy 默认
 
 

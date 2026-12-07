@@ -388,3 +388,24 @@ def test_cmd_doctor_direct_call_model_missing_exits_one(monkeypatch):
     for name in ("EASYCODE_MODEL", "EASYCODE_BASE_URL", "EASYCODE_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     assert cmd_doctor(argparse.Namespace(cwd=None)) == 1
+
+
+def test_python_m_easycode_subprocess_help():
+    """`python -m easycode`（__main__.py）：doctor --help 不报错，顶层 --help 列出 run/serve/doctor。
+
+    走子进程真跑一次模块入口；PYTHONPATH 指到本仓 src，避免依赖安装方式。
+    """
+    import os
+    from pathlib import Path
+    src = str(Path(doctor.__file__).resolve().parent.parent)
+    existing = os.environ.get("PYTHONPATH")
+    env = dict(os.environ, PYTHONPATH=f"{src}{os.pathsep}{existing}" if existing else src)
+    for argv, expected in (
+        (["-m", "easycode", "doctor", "--help"], ("doctor", "--cwd")),
+        (["-m", "easycode", "--help"], ("run", "serve", "doctor")),
+    ):
+        result = subprocess.run([sys.executable, *argv], capture_output=True,
+                                text=True, env=env, timeout=60)
+        assert result.returncode == 0, f"{argv} 退出码 {result.returncode}：{result.stderr}"
+        for token in expected:
+            assert token in result.stdout, f"{argv} 输出缺少 {token}"

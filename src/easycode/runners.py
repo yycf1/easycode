@@ -10,7 +10,8 @@ Git for Windows 自带的 Git Bash（POSIX 语法，模型按习惯写的命令�
 Docker 后端初始化时先探测引擎与镜像状态（docker_status），三种不可用情形（未安装 /
 未启动 / 镜像没构建）各给一条可操作的报错。超时 / 取消 / 输出超限时整组结束命令及
 其后代：Windows 用作业对象（Git Bash/MSYS 派生的链外后代也逃不掉），其他系统用
-进程组；命令正常结束时它留下的后台进程继续运行。
+进程组；命令正常结束时不主动收尾（Git Bash 下 `&` 留下的后台进程约半秒内自行结束，
+别指望 `&` 让服务常驻，见 docs/本机运行方式.md）。
 """
 from __future__ import annotations
 
@@ -236,8 +237,9 @@ def process(argv, *, cwd, timeout, env=None, cancel=None):
     """Bounded log files prevent unbounded pipe buffers; kill the process tree on timeout/cancel.
 
     Windows 上子进程放进作业对象：超时 / 取消 / 输出超限走 TerminateJobObject 整组
-    结束（Git Bash/MSYS 派生的链外后代也算在内）；命令正常结束则不动作业——它留下
-    的后台进程（如 `npm run dev &`）继续活着，因此刻意不设 KILL_ON_JOB_CLOSE，作业
+    结束（Git Bash/MSYS 派生的链外后代也算在内）；命令正常结束则不动作业——不主动
+    收尾它留下的后台进程（如 `npm run dev &`；实测 Git Bash 会在命令返回后约半秒内
+    让它们自行结束，与作业对象无关），因此刻意不设 KILL_ON_JOB_CLOSE，作业
     句柄在 finally 里关闭、所有路径不泄漏。作业创建/分配失败时降级回
     taskkill /PID /T /F + child.kill()。kill_mode 记录实际用的收尾方式：
     "job" / "taskkill"（Windows）与 "killpg"（POSIX 进程组，行为不变）。

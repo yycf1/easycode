@@ -49,8 +49,8 @@ def docker_status():
     image = default_image()
     if not shutil.which("docker"):
         return {"state": "not_installed", "server_version": None, "image": image, "image_ready": None,
-                "reason": "未安装 Docker：PATH 里找不到 docker 可执行文件；请先安装 Docker Desktop，"
-                          "或为可信目录显式选择本机执行（allow_local）。"}
+                "reason": "未安装 Docker：没有找到 Docker，请先安装 Docker Desktop；"
+                          "或者新建会话时把执行方式选成「直接在本机跑」（仅建议可信文件夹）。"}
     try:
         ping = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
                               capture_output=True, text=True, timeout=15)
@@ -304,7 +304,8 @@ def process(argv, *, cwd, timeout, env=None, cancel=None):
                     "seconds": round(time.monotonic() - started, 3), "command": argv,
                     "kill_mode": kill_mode}
         finally:
-            # 作业句柄所有路径都要关；正常结束不 Terminate，命令留下的后台进程继续活着
+            # 作业句柄所有路径都要关；正常结束不 Terminate（EasyCode 不主动收尾后台
+            # 进程——Git Bash 下命令返回后它们约半秒内自行结束，见 docs/本机运行方式.md）
             if job is not None:
                 _nt_close_handle(job)
 
@@ -419,7 +420,7 @@ class DockerRunner:
                     f"默认镜像 {image} 还没构建：请在 EasyCode 仓库根目录执行"
                     f" docker build -f Dockerfile.runner -t {image} ."
                     "（Dockerfile.runner 与 README 同级），构建完成后再选 Docker 后端；"
-                    "或为可信目录显式选择本机执行（allow_local）。")
+                    "或者新建会话时把执行方式选成「直接在本机跑」（仅建议可信文件夹）。")
 
     @staticmethod
     def command_run(workspace, command, image, name):

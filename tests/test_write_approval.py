@@ -7,12 +7,14 @@
   service.approve，覆盖 W1/W2/W3（超时）/W4（同路径只问一次）/W7（取消按拒绝）。
 """
 import json
+import sys
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
+from easycode.cli import terminal_approver
 from easycode.settings import Settings
 from easycode.tools import ToolContext
 from easycode.tools.builtins import build_registry
@@ -104,6 +106,32 @@ def test_no_approval_channel_still_refuses_directly(tmp_path):
     assert result["ok"] is False and "只读" in result["output"]
     assert (tmp_path / "tests" / "test_x.py").read_text(encoding="utf-8") == "old\n"
     assert ctx.denied == ["tests/test_x.py"] and ctx.approved == []
+
+
+def test_terminal_approver_without_tty_refuses_and_wording_covers_writes(monkeypatch, capsys):
+    """P4：无交互终端时 terminal_approver 按拒绝；写文件也走这条通道，文案不再只提「危险命令」。"""
+    class _NoTty:
+        def isatty(self):
+            return False
+
+    monkeypatch.setattr(sys, "stdin", _NoTty())
+    assert terminal_approver("write", "tests/test_x.py：默认只读规则（测试/依赖声明/CI/密钥）") is False
+    err = capsys.readouterr().err
+    assert "需要确认的操作已拒绝" in err and "tests/test_x.py" in err
+    assert "危险命令" not in err
+
+
+def test_default_rule_detail_uses_rule_name_not_custom_wrapper(tmp_path):
+    """默认名单命中时 policy 返回规则名：确认详情必须是「默认只读规则（…）」，
+    不能再被 _rule_label 当成自定义模式包一层（回归：合并后规则名不在 DEFAULT_PROTECTED）。"""
+    approve = Approver(True)
+    ctx = make_ctx(tmp_path, approve=approve)
+    result = dispatch(build_registry(), "write", {"path": "tests/test_x.py", "content": "x = 1\n"}, ctx)
+    assert result["ok"] is True
+    kind, detail = approve.calls[0]
+    assert kind == "write" and "tests/test_x.py" in detail
+    assert "默认只读规则（测试/依赖声明/CI/密钥）" in detail
+    assert "自定义只读规则" not in detail
 
 
 def test_custom_protected_list_detail_shows_hit_pattern(tmp_path):
@@ -206,6 +234,18 @@ def test_session_write_approval_then_writes(service):
     assert result["ok"] is True
     diff = wait_event(service, created["id"], "diff_summary")[0]["data"]
     assert "tests/test_x.py" in diff["approved"] and "tests/test_x.py" not in diff["denied"]
+
+
+def test_session_approved_paths_not_marked_out_of_policy(service):
+    """P2：用户同意写入的只读路径不进 diff_summary.out_of_policy（经同意不算越界）。"""
+    created = service.start(cwd=service.workspace, task="写个测试", backend="local", tools=["write"])
+    request = wait_event(service, created["id"], "approval_request")[0]["data"]
+    service.approve(created["id"], request["request_id"], True)
+    wait_terminal(service, created["id"])
+    diff = wait_event(service, created["id"], "diff_summary")[0]["data"]
+    assert diff["approved"] == ["tests/test_x.py"]
+    assert "tests/test_x.py" not in diff["out_of_policy"]
+    assert diff["out_of_policy"] == []
 
 
 def test_session_write_denied_keeps_file_absent(service):

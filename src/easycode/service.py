@@ -255,7 +255,9 @@ class SessionService:
             self.store.update(session_id, status=status, tokens=dict(client.tokens),
                               cached_tokens=client.cached_tokens, cost=client.cost_estimate,
                               calls=client.calls)
-            out_of_policy = policy.diff_boundary(ctx.written)
+            approved = {policy.normalize(path) for path in ctx.approved}
+            out_of_policy = [path for path in policy.diff_boundary(ctx.written)
+                             if path not in approved]  # 经用户同意写入的不算越界
             self.store.event(session_id, "diff_summary", {
                 "written": list(ctx.written), "denied": list(ctx.denied),
                 "approved": list(ctx.approved),

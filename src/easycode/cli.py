@@ -34,9 +34,9 @@ def _observed(client):
 
 
 def terminal_approver(kind, detail):
-    """CLI 的确认通道：有终端就问一句，没终端就按拒绝（危险命令绝不静默执行）。"""
+    """CLI 的确认通道：有终端就问一句，没终端就按拒绝（需要确认的操作绝不静默执行——危险命令与写保护都走这里）。"""
     if not sys.stdin.isatty():
-        print(f"\n[policy] 无交互终端，危险命令已拒绝：{str(detail)[:200]}", file=sys.stderr)
+        print(f"\n[policy] 无交互终端，需要确认的操作已拒绝：{str(detail)[:200]}", file=sys.stderr)
         return False
     print(f"\n[policy] 需要确认（{kind}）：\n{detail}\n允许执行？[y/N] ", end="", flush=True)
     try:

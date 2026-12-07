@@ -38,8 +38,14 @@ DEFAULT_RULE_LABEL = "默认只读规则（测试/依赖声明/CI/密钥）"
 
 
 def _rule_label(pattern):
-    """给用户与模型看的规则名：默认名单用统称，自定义名单显示命中的模式。"""
-    return DEFAULT_RULE_LABEL if pattern in policy.DEFAULT_PROTECTED else f"自定义只读规则（{pattern}）"
+    """给用户与模型看的规则名：默认规则用统称，自定义名单显示命中的模式。
+
+    合并后的 policy.matched_protection 对默认名单返回规则名 DEFAULT_RULE_NAME
+    （不再是具体模式），旧名单里的模式也要认——两条路都归到同一个统称。
+    """
+    if pattern == policy.DEFAULT_RULE_NAME or pattern in policy.DEFAULT_PROTECTED:
+        return DEFAULT_RULE_LABEL
+    return f"自定义只读规则（{pattern}）"
 
 
 def _guard_write(ctx, rel):

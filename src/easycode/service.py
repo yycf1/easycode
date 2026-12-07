@@ -4,16 +4,22 @@
 其中直接读写；bash 默认进一次性加固容器。会话行是无 schema JSON，事件流
 即完整执行记录（SSE 断线续传依赖事件游标）。
 
-三条能力的编排点都在这一个文件里，别的层只提供纯函数：
+四条能力的编排点都在这一个文件里，别的层只提供纯函数：
 
 - P1 分层压缩：每次模型调用前跑 `context.compact`，压缩统计进事件流
   （UI 可显示角标，`scripts/token_curve.py` 直接读它出曲线）；
 - P2 记忆沉淀：开跑前按任务召回并注入系统提示，终态后丢到独立线程池提炼入库；
 - P3 权限确认：危险命令阻塞等 `/approve`，超时按拒绝处理，状态机多一个
-  `waiting_approval`（阻塞的是工作线程，不是事件循环）。
+  `waiting_approval`（阻塞的是工作线程，不是事件循环）；
+- P4 会话改动记录：工作线程里在 agent_loop 前后拍工作区快照（changes 模块），
+  会话行记 `changes` 字段，每轮结束发 `changes_summary` 事件；清单/文件内容/
+  还原走 API（见 api.py）。快照任何失败都降级为"不可用"，绝不影响会话本身。
 """
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +28,7 @@ from pathlib import Path
 import easycode.context as context
 import easycode.memory as memory
 import easycode.policy as policy
+from easycode.changes import ChangeTracker
 from easycode.core.loop import agent_loop
 from easycode.prompt import system_prompt
 from easycode.providers.openai_compat import ChatCompletionsClient
@@ -34,6 +41,7 @@ ACTIVE_STATUS = {"queued", "running", "waiting_approval"}
 TERMINAL_STATUS = {"completed", "error", "cancelled", "max_steps", "max_cost", "max_seconds",
                    "interrupted", "empty_response"}
 APPROVAL_TIMEOUT = 60   # 秒；超时按拒绝处理，好过让工作线程无限期占着
+CHANGES_FILES_LIMIT = 500  # 清单接口 files 的条数上限；超出置 truncated 并给真实 total
 
 
 class _Pending:
@@ -236,6 +244,12 @@ class SessionService:
         def on_event(kind, data):
             self.store.event(session_id, kind, data)
 
+        # 会话改动记录（P4）：跟踪器在工作线程里构造，任何失败降级为不可用；
+        # 「开始前」快照必须在循环开始、模型有机会写文件之前完成。
+        tracker = self.open_tracker(workspace, session_id)
+        round_no = (self.store.get(session_id) or {}).get("round", 1)
+        record = self._ensure_before_snapshot(session_id, tracker)
+
         result = None
         try:
             result = agent_loop(messages=messages, client=client, tools=registry, ctx=ctx,
@@ -252,6 +266,9 @@ class SessionService:
         finally:
             stop = result["stop_reason"] if result else "provider_error"
             status = {"completed": "completed", "provider_error": "error"}.get(stop, stop)
+            # 改动记录收尾放在状态翻转**之前**：「结束后」快照有耗时（diff_summary 也在
+            # 它之后），先翻状态会让轮询方在事件没落全时就看到终态。
+            self._finish_changes(session_id, tracker, record, round_no)
             self.store.update(session_id, status=status, tokens=dict(client.tokens),
                               cached_tokens=client.cached_tokens, cost=client.cost_estimate,
                               calls=client.calls)
@@ -263,6 +280,191 @@ class SessionService:
             self.cancels.pop(session_id, None)
             if status == "completed":
                 self.memory_pool.submit(self._distill, session_id)
+
+    # ---- P4：会话改动记录 ----------------------------------------------------------
+    def _snapshot_dir(self, session_id) -> Path:
+        """一个会话的快照仓库：<data_dir>/snapshots/<session_id>/git。"""
+        return self.settings.data_dir / "snapshots" / session_id / "git"
+
+    def open_tracker(self, workspace, session_id) -> ChangeTracker | None:
+        """构造这个会话的快照跟踪器；任何失败降级为 None——快照绝不影响会话。"""
+        try:
+            return ChangeTracker(Path(workspace), self._snapshot_dir(session_id))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _take_snapshot(tracker) -> str | None:
+        """拍一次快照；模块在加固后已不抛业务异常，这里再兜一层编程错误。"""
+        if tracker is None:
+            return None
+        try:
+            return tracker.snapshot()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _tracker_reason(tracker) -> str | None:
+        """不可用原因；跟踪器都没构造出来时按 git 层错误处理。"""
+        if tracker is None:
+            return "git_error"
+        return tracker.last_reason or "git_error"
+
+    def _ensure_before_snapshot(self, session_id, tracker) -> dict:
+        """会话还没有「开始前」快照时拍一张（第一轮，或之前没拍成的续跑轮）。
+
+        续跑轮沿用会话最初的「开始前」快照——清单表达的是整个会话到目前为止
+        改了什么。结果写进会话数据 changes 字段；失败只记 reason，绝不抛。
+        """
+        session = self.store.get(session_id) or {}
+        record = dict(session.get("changes") or {})
+        record.setdefault("before", None)
+        record.setdefault("after", None)
+        record.setdefault("reason", None)
+        record.setdefault("count", None)
+        if record.get("before"):
+            return record
+        handle = self._take_snapshot(tracker)
+        if handle:
+            record["before"] = handle
+            record["reason"] = None
+        else:
+            record["reason"] = self._tracker_reason(tracker)
+        try:
+            self.store.update(session_id, changes=record)
+        except KeyError:  # 会话已被删除：快照结果随手丢弃
+            pass
+        return record
+
+    def _finish_changes(self, session_id, tracker, record, round_no) -> None:
+        """一轮收尾：「结束后」快照 → 算清单条数 → 更新会话数据 → 发 changes_summary 事件。
+
+        不可用时 count 为 None 且带 reason；available 不单独存，由 before/after
+        句柄是否都存在推出。
+        """
+        handle = self._take_snapshot(tracker)
+        count = None
+        reason = None
+        if handle:
+            record["after"] = handle
+            if record.get("before"):
+                try:
+                    count = len(tracker.changes(record["before"], handle))
+                except Exception:
+                    reason = self._tracker_reason(tracker)
+            else:
+                reason = record.get("reason") or self._tracker_reason(tracker)
+        else:
+            reason = record.get("reason") or self._tracker_reason(tracker)
+        record["count"] = count
+        record["reason"] = reason if count is None else None
+        try:
+            self.store.update(session_id, changes=record)
+        except KeyError:
+            pass
+        self.store.event(session_id, "changes_summary", {
+            "before": record.get("before"), "after": handle, "count": count,
+            "reason": record["reason"], "round": round_no})
+
+    def changes_summary(self, session_id) -> dict:
+        """改动清单摘要（GET /api/sessions/{id}/changes 的响应体）。
+
+        available 由 before/after 句柄都存在推出；文件列表实时从两次快照算，
+        最多 CHANGES_FILES_LIMIT 条，超出置 truncated 并给真实 total。
+        """
+        session = self.store.get(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        record = session.get("changes") or {}
+        before, after = record.get("before"), record.get("after")
+        payload = {"available": bool(before and after), "reason": record.get("reason"),
+                   "before": before, "after": after, "count": record.get("count"),
+                   "total": None, "truncated": False, "files": []}
+        if not payload["available"]:
+            return payload
+        tracker = self.open_tracker(session["workspace"], session_id)
+        if tracker is None:
+            payload["available"] = False
+            payload["reason"] = "git_error"
+            payload["count"] = None
+            return payload
+        try:
+            items = tracker.changes(before, after)
+        except Exception:
+            payload["available"] = False
+            payload["reason"] = "git_error"
+            payload["count"] = None
+            return payload
+        payload["total"] = len(items)
+        payload["files"] = items[:CHANGES_FILES_LIMIT]
+        payload["truncated"] = len(items) > CHANGES_FILES_LIMIT
+        return payload
+
+    def restore_changes(self, session_id, *, paths=None, restore_all=False) -> dict:
+        """把列出的路径恢复成「开始前」的样子（会话新建的文件会被删除）。
+
+        运行中的会话拒绝（ValueError → 409）；没有可用改动记录拒绝（ValueError
+        → 409）；模块校验出不合法路径原样抛 ChangeTrackingError（→ 400，一个
+        文件不动）。成功后重新拍「结束后」快照、更新会话数据、发
+        changes_restored 事件，返回新的改动摘要。
+        """
+        session = self.store.get(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        if session["status"] in ACTIVE_STATUS:
+            raise ValueError("会话还在运行，请等它结束后再还原改动。")
+        record = session.get("changes") or {}
+        before, after = record.get("before"), record.get("after")
+        if not (before and after):
+            raise ValueError(f"改动记录不可用（原因：{record.get('reason') or '未知'}），无法还原。")
+        tracker = self.open_tracker(session["workspace"], session_id)
+        if tracker is None:
+            raise ValueError("快照记录不可用（无法打开快照仓库），无法还原。")
+        if restore_all:
+            targets = [item["path"] for item in tracker.changes(before, after)]
+        else:
+            targets = list(paths or [])
+        done = tracker.restore(before, targets)  # 不合法路径在这里抛，一个文件不动
+        new_after = self._take_snapshot(tracker)
+        count = None
+        reason = None
+        if new_after:
+            try:
+                count = len(tracker.changes(before, new_after))
+            except Exception:
+                reason = self._tracker_reason(tracker)
+        else:
+            reason = self._tracker_reason(tracker)
+        record = {"before": before, "after": new_after, "count": count,
+                  "reason": reason if count is None else None}
+        try:
+            self.store.update(session_id, changes=record)
+        except KeyError:
+            pass
+        self.store.event(session_id, "changes_restored",
+                         {"paths": done, "count": len(done), "after": new_after})
+        return self.changes_summary(session_id)
+
+    def delete_session(self, session_id) -> bool:
+        """删除会话：取消运行、删库行，并把这个会话的快照目录一并清掉
+        （找不到或删除失败都忽略，不影响删除会话本身）。"""
+        self.cancel(session_id)
+        deleted = self.store.delete(session_id)
+        if deleted:
+            self._rmtree_force(self._snapshot_dir(session_id).parent)
+        return deleted
+
+    @staticmethod
+    def _rmtree_force(path: Path) -> None:
+        """强删目录树：Windows 上 git 的松散对象文件带只读属性，普通 rmtree 会
+        把它们留下；删不掉的先清只读位再试一次，仍失败就随它去（不挡删会话）。"""
+        def on_error(func, target, exc_info):
+            try:
+                os.chmod(target, stat.S_IWRITE)
+                func(target)
+            except OSError:
+                pass
+        shutil.rmtree(path, onerror=on_error)  # 3.13 及以前是 onerror（on_error 3.14 才有）
 
     # ---- P2：终态提炼 ------------------------------------------------------------
     def _distill(self, session_id):

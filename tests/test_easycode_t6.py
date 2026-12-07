@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from easycode.api import create_app
 from easycode.core.loop import agent_loop
-from easycode.tools import ToolContext
+from easycode.tools import Tool, ToolContext
 from easycode.tools.builtins import build_registry
 
 from test_easycode_core import ScriptedClient
@@ -145,17 +145,62 @@ def test_pick_directory_reports_platform_limitation(model_client, monkeypatch):
 
 
 def test_registry_blocks_consecutive_identical_calls(tmp_path):
+    """「连续相同调用 5 次」规则保留；用每次输出不同的工具，避开「相同结果」护栏。"""
     registry = build_registry({"read"})
-    registry.register(_echo_tool())
+    counter = {"n": 0}
+
+    def ticking(args, ctx):
+        counter["n"] += 1
+        return f"tick {counter['n']}", {"n": counter["n"]}
+
+    registry.register(Tool(name="tick", description="每次结果不同",
+                           parameters={"type": "object", "properties": {}}, run=ticking))
     ctx = ToolContext(workspace=tmp_path)
-    call = {"id": "c", "function": {"name": "echo", "arguments": '{"text": "same"}'}}
+    call = {"id": "c", "function": {"name": "tick", "arguments": "{}"}}
     for _ in range(4):
         assert registry.dispatch(call, ctx)["ok"]
     blocked = registry.dispatch(call, ctx)
     assert not blocked["ok"] and "重复相同调用" in blocked["output"]
     # 中间插入不同动作后计数重置，原调用恢复可执行
-    registry.dispatch({"id": "c2", "function": {"name": "echo", "arguments": '{"text": "other"}'}}, ctx)
+    registry.dispatch({"id": "c2", "function": {"name": "tick", "arguments": '{"x": 1}'}}, ctx)
     assert registry.dispatch(call, ctx)["ok"]
+
+
+def test_a14_third_identical_result_within_recent_calls_is_blocked(tmp_path):
+    """最近 12 次内同一调用第 3 次拿到完全相同的结果才拦；中间文件改过就不拦。"""
+    (tmp_path / "note.txt").write_text("hello\n", encoding="utf-8")
+    (tmp_path / "other.txt").write_text("other\n", encoding="utf-8")
+    registry = build_registry({"read"})
+    ctx = ToolContext(workspace=tmp_path)
+    call = {"id": "c", "function": {"name": "read", "arguments": '{"path": "note.txt"}'}}
+    assert registry.dispatch(call, ctx)["ok"]
+    assert registry.dispatch(call, ctx)["ok"]            # 相同结果第 2 次：放行
+    (tmp_path / "note.txt").write_text("changed\n", encoding="utf-8")
+    third = registry.dispatch(call, ctx)
+    assert third["ok"] and "changed" in third["output"]  # 文件被改过：结果不同，不拦
+    assert registry.dispatch(call, ctx)["ok"]            # 相同结果第 2 次：放行
+    # 插入一次别的调用，重置「连续相同」计数，让第 3 次相同结果轮到新规则来拦
+    registry.dispatch({"id": "c9", "function": {"name": "read",
+                                                "arguments": '{"path": "other.txt"}'}}, ctx)
+    blocked = registry.dispatch(call, ctx)
+    assert not blocked["ok"] and "完全相同的结果" in blocked["output"]
+    assert blocked["details"]["error"] == "repeated_call"
+
+
+def test_a14_window_slides_after_twelve_other_calls(tmp_path):
+    """相同结果的历史被 12 次其它调用挤出窗口后，同一调用重新计数。"""
+    (tmp_path / "note.txt").write_text("hello\n", encoding="utf-8")
+    registry = build_registry({"read"})
+    ctx = ToolContext(workspace=tmp_path)
+    same = {"id": "c", "function": {"name": "read", "arguments": '{"path": "note.txt"}'}}
+    assert registry.dispatch(same, ctx)["ok"]
+    assert registry.dispatch(same, ctx)["ok"]
+    for index in range(12):  # 12 次别的调用把前面两条挤出窗口
+        (tmp_path / f"other{index}.txt").write_text(f"content {index}\n", encoding="utf-8")
+        other = {"id": f"o{index}", "function": {"name": "read",
+                                                 "arguments": json.dumps({"path": f"other{index}.txt"})}}
+        assert registry.dispatch(other, ctx)["ok"]
+    assert registry.dispatch(same, ctx)["ok"]            # 旧的同结果历史已滑出窗口
 
 
 def test_system_prompt_includes_shell_hint_by_backend(tmp_path):

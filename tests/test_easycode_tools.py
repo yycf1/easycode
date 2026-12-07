@@ -161,3 +161,25 @@ def test_edit_multi_match_reports_first_location(tmp_path):
     result = dispatch(registry, "edit", {"path": "dup.py", "old": "a = 1", "new": "a = 9"}, make_ctx(tmp_path))
     assert result["ok"] is False
     assert "匹配 2 处" in result["output"] and "第 1 行" in result["output"]  # 直接给出首处，省一轮 read
+
+
+# ---- 批次 1：read 翻页提示（A13） ----------------------------------------------
+
+def test_a13_read_reports_paging_hint_when_lines_remain(tmp_path):
+    (tmp_path / "long.txt").write_text("\n".join(f"line {i}" for i in range(30)), encoding="utf-8")
+    registry = build_registry({"read"})
+    ctx = make_ctx(tmp_path)
+    first = dispatch(registry, "read", {"path": "long.txt", "limit": 10}, ctx)
+    assert first["details"]["truncated"] is True
+    assert "共 30 行" in first["output"] and "本次显示 1–10 行" in first["output"]
+    assert "offset=11" in first["output"]
+    assert first["output"].rstrip().endswith("offset=11）")
+    second = dispatch(registry, "read", {"path": "long.txt", "offset": 11, "limit": 10}, ctx)
+    assert "本次显示 11–20 行" in second["output"] and "offset=21" in second["output"]
+    last = dispatch(registry, "read", {"path": "long.txt", "offset": 21, "limit": 10}, ctx)
+    assert last["details"]["truncated"] is False
+    assert "继续读" not in last["output"]               # 显示完了：没有翻页提示
+    full = dispatch(registry, "read", {"path": "long.txt"}, ctx)
+    assert "继续读" not in full["output"]               # 默认 2000 行：一页读完不提示
+    beyond = dispatch(registry, "read", {"path": "long.txt", "offset": 99}, ctx)
+    assert beyond["output"].startswith("（空文件或范围为空）") and "继续读" not in beyond["output"]

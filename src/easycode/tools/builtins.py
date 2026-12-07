@@ -75,7 +75,11 @@ def read_tool():
         details = {"path": _rel(ctx.workspace, path), "start": offset,
                    "end": offset + len(window) - 1, "total_lines": len(lines),
                    "truncated": offset - 1 + limit < len(lines)}
-        return (numbered or "（空文件或范围为空）"), details
+        output = numbered or "（空文件或范围为空）"
+        if details["truncated"]:  # 还有没显示的行：明确告诉模型从哪里接着读
+            output += (f"\n…（共 {len(lines)} 行，本次显示 {offset}–{details['end']} 行；"
+                       f"继续读用 offset={details['end'] + 1}）")
+        return output, details
 
     return Tool(name="read", description="读取工作目录内一个文本文件；默认前 2000 行，可用 offset/limit 翻页。",
                 parameters=READ_PARAMETERS, run=run)

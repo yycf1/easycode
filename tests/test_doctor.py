@@ -405,7 +405,7 @@ def test_python_m_easycode_subprocess_help():
         (["-m", "easycode", "--help"], ("run", "serve", "doctor")),
     ):
         result = subprocess.run([sys.executable, *argv], capture_output=True,
-                                text=True, env=env, timeout=60)
+                                encoding="utf-8", errors="replace", env=env, timeout=60)
         assert result.returncode == 0, f"{argv} 退出码 {result.returncode}：{result.stderr}"
         for token in expected:
             assert token in result.stdout, f"{argv} 输出缺少 {token}"

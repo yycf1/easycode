@@ -54,7 +54,7 @@ def docker_status():
                           "或者新建会话时把执行方式选成「直接在本机跑」（仅建议可信文件夹）。"}
     try:
         ping = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
-                              capture_output=True, text=True, timeout=15)
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return {"state": "not_running", "server_version": None, "image": image, "image_ready": None,
                 "reason": "Docker 已安装但引擎没有响应（docker info 超时或失败）；"
@@ -65,7 +65,7 @@ def docker_status():
     version = (ping.stdout or "").strip()
     try:
         inspect = subprocess.run(["docker", "image", "inspect", image],
-                                 capture_output=True, text=True, timeout=15)
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         inspect = None
     image_ready = bool(inspect is not None and inspect.returncode == 0)
@@ -318,7 +318,11 @@ def _git_install_root():
     if not git:
         return None
     try:
-        probe = subprocess.run([git, "--exec-path"], capture_output=True, text=True, timeout=10)
+        # 不用 text=True：它按 locale 编码（西文 Windows 是 cp1252）解码，git 输出
+        # 一含非 ASCII 字节读管线线程就 UnicodeDecodeError 死掉，stdout 变 None，
+        # 明明找得到的 git 被当成"没找到"。显式 UTF-8 + replace 任何输出都解得动。
+        probe = subprocess.run([git, "--exec-path"], capture_output=True,
+                               encoding="utf-8", errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
     exec_path = (probe.stdout or "").strip()

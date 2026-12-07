@@ -60,7 +60,8 @@ def _python_check(settings):
 def _git_version(git):
     """git --version 的首行输出（如 "git version 2.45.0"）；执行失败返回空串。"""
     try:
-        probe = subprocess.run([git, "--version"], capture_output=True, text=True, timeout=10)
+        probe = subprocess.run([git, "--version"], capture_output=True,
+                               encoding="utf-8", errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     lines = (probe.stdout or "").strip().splitlines()

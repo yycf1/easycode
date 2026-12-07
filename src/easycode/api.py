@@ -326,7 +326,7 @@ def create_app(settings=None):
         current = read_env_config(settings.env_path)
         api_key = body.api_key.strip() or current[API_KEY_KEY] or settings.api_key
         if not api_key:
-            raise HTTPException(400, "请填写 API Key。")
+            raise HTTPException(400, "请填写密钥。")
         values = write_env_config(settings.env_path, model=body.model.strip(),
                                   base_url=body.base_url.strip().rstrip("/"), api_key=api_key)
         apply_to_process(values)

@@ -363,7 +363,6 @@ a.ghost { display: inline-block; }
 
 /* ---------- 6. 事件卡 ---------- */
 .error-card { background: var(--danger-soft); border: 1px solid var(--danger-line); border-radius: 10px; padding: 10px 14px; color: var(--red); font-size: 13px; }
-.done-card { color: var(--muted); font-size: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 16px; width: fit-content; }
 /* 危险命令确认卡：等用户点头才执行 */
 .approval-card { border: 1px solid var(--danger-line); background: var(--danger-soft); border-radius: 10px; padding: 10px 14px; font-size: 13px; }
 .approval-card b { color: var(--red); }
@@ -382,6 +381,18 @@ a.ghost { display: inline-block; }
 .meta-line { display: flex; }
 .meta-chip { color: var(--muted); font-size: 11px; background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 2px 10px; width: fit-content; }
+
+/* 结果卡：会话终态的安静小结（首行口语 + 一行数据），居中、低视觉重量 */
+.result-card {
+  align-self: center; width: 100%; max-width: 460px; text-align: center;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 18px;
+}
+.result-head { font-size: 13px; font-weight: 600; color: var(--ink); }
+.result-head.bad { color: var(--red); }
+.result-data { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.result-sep { margin: 0 7px; color: var(--line); }
+.result-files { color: inherit; padding: 1px 5px; border-radius: 6px; }
+.result-files:hover { color: var(--accent); background: var(--soft); }
 
 /* ---------- 7. 输入区（悬浮圆角卡片，与消息流同列居中） ---------- */
 .composer { background: transparent; padding: 6px 26px 16px; }

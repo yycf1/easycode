@@ -1,6 +1,7 @@
 # EasyCode
 
 [![Checks](https://github.com/yycf1/easycode/actions/workflows/ci.yml/badge.svg)](https://github.com/yycf1/easycode/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **pi 式极简编程 agent**（架构学习参考 [badlogic/pi-mono](https://github.com/badlogic/pi-mono)）：给它一个目录和一句任务，它读代码、改文件、在加固容器里跑命令，做完用中文向你总结。手写极简 agent 循环、原生 tool_calls、steering 插话、AGENTS.md 分层定制、JSONL 会话导出。
 
@@ -8,10 +9,10 @@
 - **四工具面**（`tools/`）：read（offset/limit 翻页，没读完会提示「共 N 行，本次显示 a–b 行；继续读用 offset=…」）/ bash（command + timeout）/ edit（old 精确唯一匹配）/ write（新建或整体重写），与 pi 同名同参；ls/grep 是可选加速器，`--tools` 显式开启。重复调用双护栏：连续相同调用 5 次拦下；最近 12 次里同一调用第 3 次拿到完全相同的结果也拦（文件改过、结果变了就不拦）。
 - **steering**：agent 运行中随时插话，消息排队，当前工具轮结束、下一次模型调用前自动注入（turn 边界，pi 语义）；停止会话会一并清空队列。
 - **continue**：会话结束后在同一会话继续追加指令，完整上下文保留（round+1，预算沿用）；中断会话续跑时自动补齐协议序列。
-- **沙箱 bash**：默认 Docker 一次性加固容器（断网、非 root、系统层只读、CPU/内存/进程数受限）；可信目录可切本机直跑。这是相对 pi 默认 YOLO 的刻意差异——pi 作者的建议是"不放心就进容器"，我们直接把容器做成了默认项。
+- **沙箱 bash**：默认 Docker 一次性加固容器（断网、非 root、系统层只读、CPU/内存/进程数受限）；可信目录可切本机直跑（Windows 上优先 Git Bash，找不到再退回 cmd）。Docker 后端启动前探测三种状态（未安装 / 已装未启动 / 镜像未构建），各给一条处理提示。这是相对 pi 默认 YOLO 的刻意差异——pi 作者的建议是"不放心就进容器"，我们直接把容器做成了默认项。
 - **分层上下文压缩**（`context.py`）：预算是唯一触发条件——估算没超预算就什么都不做（小任务零干预），超了才按 L1（旧步的超长输出保头尾抽关键行，单行截到 240 字）→ L2（同轮 ≥3 个结果各压到 600 字内附退出码汇总）→ L3（最早的步整步折叠）逐层做，每层做完重新估算，落进预算就停。最新一步的工具结果任何一层都不压——那是模型马上要看的。折叠摘要带参数（`read src/app.py (1-200)`、`bash pytest -q`），步骤编号跨多次折叠递增。上一次调用的真实用量（`prompt_tokens` 与请求字符数）参与预算折算（字符/token 比限制在 1.0–6.0，没有真实用量时按 2.5 估）。30 步、每步约 6KB 输出的任务实测 21.5 万字符 → 3.7 万字符（预算 16000，估法见验证记录）。折叠只按整步做，每次结果都过协议自检，坏协议自动退回原文。
-- **会话记忆沉淀**（`memory.py`）：会话进入终态后自动提炼 3-5 条经验（场景/做法/结论/证据），按「全局 + 项目」两层存成 markdown；下次同类任务按 2-gram 重合度召回 top3 注入系统提示。同一键覆盖写、旧条目进归档，提炼失败静默不影响终态。
-- **权限与安全校验**（`policy.py`）：`tests/**`、`pyproject.toml`、`.github/**`、`.env*`、`.git/**` 默认只读，拒写把理由回喂给模型自纠；`rm -rf` / 强推 / `chmod 777` / `curl | sh` 这类命令转人工确认（工作台弹卡，60 秒不选按拒绝），每轮结束按实际写过的路径做 diff 边界校验。
+- **会话记忆沉淀**（`memory.py`）：会话进入终态后自动提炼 3-5 条经验（场景/做法/结论/证据），按「全局 + 项目」两层存成 markdown；下次同类任务按「中文两字片段 + 英文单词」重合度召回，双门槛（共有词 ≥ 2 且得分 ≥ 0.2）挡住假相关，取 top3 注入系统提示。同一键或近重复覆盖写、旧条目进归档，提炼失败静默不影响终态。
+- **权限与安全校验**（`policy.py`）：`tests/**`、`pyproject.toml`、`.github/**`、`.env*`、`.git/**` 按路径结构默认只读，拒写把理由回喂给模型自纠；`rm -rf` / 强推 / `chmod 777` / `curl | sh` 这类危险命令判定带引号感知（引号外没有执行入口就只是普通文字，`echo "rm -rf /"` 不误报）并补全等价写法（`rm -r -f`、`--recursive --force`、`git push -f` 等同样拦），命中转人工确认（工作台弹卡，60 秒不选按拒绝），每轮结束按实际写过的路径做 diff 边界校验。
 - **AGENTS.md**：全局 `~/.easycode/AGENTS.md` → 项目 `工作区/AGENTS.md` 逐层追加进系统提示；系统提示本体保持 <1000 tokens 的极简。
 
 ## 快速运行
@@ -41,6 +42,8 @@ uv run easycode run "只读检查这个目录" --cwd . --backend local --tools r
 | `EASYCODE_CONTEXT_BUDGET` | `16000` | 上下文预算（估算 token，低于 2000 按 2000 处理）；超过预算才触发分层压缩，逐层压到落进预算为止 |
 | `EASYCODE_MAX_TOKENS` | `8192` | 模型单次输出的 token 上限（下限 1024，非法值回退 8192）；输出被截断且工具参数坏掉时，回喂「把内容拆小」的自救提示 |
 | `EASYCODE_MEMORY` | `1` | 关掉（`0`）就不做终态提炼、也不召回记忆——只想要纯 loop 时用 |
+| `EASYCODE_SHELL` | 不设则自动解析 | 本机后端用的 shell 完整路径；不设时 Windows 优先自动找 Git Bash，找不到退回 `cmd /c`（POSIX 用 `/bin/sh`） |
+| `EASYCODE_IMAGE` | `easycode-python:latest` | Docker 后端的镜像名；换镜像不影响任何加固参数，镜像仍需预先构建 |
 
 ## 上下文成本曲线
 
@@ -83,11 +86,19 @@ CSV 逐轮给出：上下文字符数与估算 token、prompt/completion token �
 | `--tmpfs /tmp` | `rw,noexec,nosuid,size=64m` | 需要临时空间，但不给可执行权限 |
 | `--env` | `PYTHONDONTWRITEBYTECODE=1` | 不让容器往挂载目录里写 `__pycache__` |
 
-本机直跑（`--backend local`）必须显式选择，且会过滤掉环境变量里名字含 `KEY / TOKEN / SECRET / PASSWORD` 的项——它不是隔离，只是"在你自己机器上跑"。
+本机直跑（`--backend local`，界面里叫「直接在本机跑（仅建议可信文件夹）」）必须显式选择；Windows 上优先用 Git Bash 执行（POSIX 语法直接可用），找不到 Git Bash 再退回 `cmd /c`，`EASYCODE_SHELL` 可显式指定。它会过滤掉环境变量里名字含 `KEY / TOKEN / SECRET / PASSWORD` 的项——它不是隔离，只是"在你自己机器上跑"。Docker 镜像可用 `EASYCODE_IMAGE` 换（默认 `easycode-python:latest`，仍需预构建）。
 
 ## 明确不做（与 pi 同款取舍）
 
 MCP、子代理、内置 todo/plan、后台任务管理、会话分支树；记忆也不用向量库（2-gram 重合 + 覆盖写就够，不引依赖）——"if I don't need it, it won't be built"。
+
+## 文档
+
+- [docs/上下文与权限设计.md](docs/上下文与权限设计.md)：分层压缩、记忆沉淀、权限校验三件事的设计与不变量
+- [docs/本机运行方式.md](docs/本机运行方式.md)：bash 在哪跑（Docker / Git Bash / sh）、`EASYCODE_SHELL` / `EASYCODE_IMAGE`、进程收尾与 Docker 三态处理
+- [docs/Docker容器隔离速记.md](docs/Docker容器隔离速记.md)：加固参数 ↔ 威胁对照、三态探测、诚实边界
+- [docs/会话改动记录设计.md](docs/会话改动记录设计.md)：会话改动记录模块（快照 / 清单 / 补丁 / 还原，`changes.py`）的设计——模块与测试已具备，尚未接入界面
+- [docs/验证记录.md](docs/验证记录.md)：各批次的实测记录
 
 ## 测试
 
@@ -95,4 +106,4 @@ MCP、子代理、内置 todo/plan、后台任务管理、会话分支树；记�
 uv run pytest -q
 ```
 
-114 项（循环/协议/工具/会话/续跑/导出/模型设置/会话重命名 + 引擎 runner/storage/牌价 + 上下文压缩 16 项 / 记忆 9 项 / 权限与确认 8 项 / 曲线脚本 3 项）；`ruff check`、`node --check` 通过。docker roundtrip 与"取消不留容器"两条用例在 Docker 引擎可用且 `easycode-python:latest` 镜像已构建时自动启用（运行参数是 `--pull never`，不现拉镜像），CI 的 docker 作业会构建镜像并运行它们。
+310 项（Windows 本机实测 307 passed / 3 skipped），按领域：危险命令判定与只读名单 141 项 / 循环·协议·steering·上限收尾 26 项 / 本机执行与进程收尾 31 项 / 记忆门槛与去重 18 项 / 上下文压缩 16 项 / 会话改动记录 13 项 / 工具与重复调用护栏 12 项 / 工作台 API（模型设置、目录选择、重命名等）15 项 / 引擎 runner 与存储 12 项 / 续跑重建与事件读全 19 项 / 牌价估算 3 项 / 曲线脚本 4 项；`ruff check`、`node --check` 通过。3 条跳过里 2 条是 docker 容器 roundtrip（Docker 引擎可用且 `easycode-python:latest` 镜像已构建时自动启用，运行参数是 `--pull never`，不现拉镜像；CI 的 docker 作业会构建镜像并运行它们），1 条是符号链接用例（环境建不了符号链接时自动跳过）。Windows 专属用例（作业对象收尾、Git Bash 推导、cmd 回退）在 Linux 上跳过。

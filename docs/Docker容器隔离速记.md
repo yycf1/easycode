@@ -36,6 +36,16 @@ bind mount 的写入落在宿主机（uid 10001）。所以容器能改工作区
 3. **镜像操作员预构建**（`docker build -f Dockerfile.runner -t easycode-python:latest .`），
    运行时 `--pull never` 不联网装依赖；镜像里只有 python + pytest。
 
+## 启动前的三态探测
+
+`DockerRunner()` 初始化时先经 `docker_status()` 探测，三种不可用情形各给一条处理提示：
+
+1. **未安装**（找不到 docker 可执行文件）→ 提示先安装 Docker Desktop，或对可信目录改用本机直跑；
+2. **已安装但引擎未启动**（`docker info` 失败或超时）→ 提示先启动 Docker Desktop 再重试；
+3. **引擎可用但镜像未构建**（`docker image inspect` 找不到镜像）→ 给出 `docker build -f Dockerfile.runner -t <镜像名> .` 的构建命令。
+
+探测结果带 `state` / `server_version` / `image` / `image_ready` / `reason` 字段；`DockerRunner(require_image=False)` 只查引擎、不查镜像，`DockerRunner(check=False)` 跳过全部探测。三态细节与处理办法见 `docs/本机运行方式.md`。
+
 ## 诚实边界（面试主动说）
 
 - 不声称防容器逃逸；实测覆盖：非 root UID、根文件系统只读、无外部网络接口、外网连接失败、

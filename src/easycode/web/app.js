@@ -10,11 +10,11 @@ const $ = (id) => document.getElementById(id);
 const state = {
   sessions: [], selected: null, session: null, config: null, providers: [], modelInfo: null,
   live: null, liveBuf: '', eventIds: new Set(), pending: [], stick: true,
-  usageList: [], stepCount: 0, sessionFilter: '',
+  usageList: [], stepCount: 0, sessionFilter: '', approvals: {},
 };
 
 const TERMINAL = new Set(['completed', 'error', 'cancelled', 'max_steps', 'max_cost', 'max_seconds', 'interrupted']);
-const STATUS_LABEL = { queued: '排队中', running: '进行中', completed: '已完成', error: '出错', cancelled: '已停止',
+const STATUS_LABEL = { queued: '排队中', running: '进行中', waiting_approval: '等待确认', completed: '已完成', error: '出错', cancelled: '已停止',
   max_steps: '达到步数上限', max_cost: '达到花费上限', max_seconds: '超时自动停止', interrupted: '已中断' };
 
 /* ---------- 基础 ---------- */
@@ -183,6 +183,42 @@ async function refreshSessions() {
   renderSessions();
 }
 
+/* ---------- 危险命令确认卡（P3：不点头就不执行） ---------- */
+function approveCardHTML(data) {
+  const kind = data.kind === 'bash' ? '这条命令被判定为危险操作' : '这一步需要你确认';
+  return `<b>${escape(kind)}</b><div class="ap-detail mono">${escape(data.detail || '')}</div>` +
+    `<div class="ap-actions"><button class="ap-yes">允许执行</button><button class="ap-no">拒绝</button></div>` +
+    `<div class="ap-note">${escape(String(data.timeout || 60))} 秒内不选，按拒绝处理；拒绝后它会换个做法。</div>`;
+}
+function appendApproval(data) {
+  const node = addNode(approveCardHTML(data), 'event approval-card');
+  const buttons = node.querySelectorAll('button');
+  const send = async (approved) => {
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      await api(`/api/sessions/${state.selected}/approve`, {
+        method: 'POST', body: JSON.stringify({ request_id: data.request_id, approved }) });
+    } catch (error) {
+      toast(`确认失败：${error.message}`, 'error');
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  };
+  node.querySelector('.ap-yes').onclick = () => send(true);
+  node.querySelector('.ap-no').onclick = () => send(false);
+  state.approvals[data.request_id] = node;
+}
+function resolveApproval(data) {
+  const node = state.approvals[data.request_id];
+  if (!node) return;
+  const label = { approved: '✓ 已允许执行', denied: '× 你拒绝了这一步', timeout: '⌛ 超时未确认，按拒绝处理' }[data.reason] || '已处理';
+  node.classList.add('resolved');
+  node.querySelector('.ap-actions').remove();
+  const note = node.querySelector('.ap-note');
+  note.textContent = label + '（结果已回喂给 agent，它会据此决定下一步）';
+  note.className = 'ap-note resolved';
+  delete state.approvals[data.request_id];
+}
+
 /* ---------- 事件流渲染 ---------- */
 function statusChip(session) {
   const label = STATUS_LABEL[session.status] || session.status;
@@ -190,10 +226,13 @@ function statusChip(session) {
   $('status').className = 'status ' + (TERMINAL.has(session.status) ? session.status : 'running');
   $('cancel-btn').classList.toggle('hidden', TERMINAL.has(session.status));
   const running = !TERMINAL.has(session.status);
+  const waiting = session.status === 'waiting_approval';
   $('composer-send').textContent = running ? '补充' : '继续';
-  $('composer-hint').textContent = running
-    ? '它正在工作——现在发送会先记下来，做完手头这步就按你的补充继续'
-    : 'Enter 发送 = 在这个会话继续（之前的经过它都记得）';
+  $('composer-hint').textContent = waiting
+    ? '它在等你确认一条危险命令——先在上面那张卡里允许或拒绝'
+    : (running
+      ? '它正在工作——现在发送会先记下来，做完手头这步就按你的补充继续'
+      : 'Enter 发送 = 在这个会话继续（之前的经过它都记得）');
   const queued = (session.queued || []).length;
   $('queue-chip').classList.toggle('hidden', !queued);
   $('queue-chip').textContent = `排队 ${queued} 条`;
@@ -266,6 +305,27 @@ function appendEvent(kind, data) {
     return;
   }
   if (kind === 'user_message') { addNode(escape(data.text), 'bubble user'); return; }
+  if (kind === 'approval_request') { appendApproval(data); return; }
+  if (kind === 'approval_result') { resolveApproval(data); return; }
+  if (kind === 'context_compact') {
+    const levels = (data.levels || []).join('+') || '分层';
+    addNode(`<span class="meta-chip">上下文压缩 ${levels}：省 ${data.freed_chars || 0} 字符` +
+      (data.folded_steps ? `，折叠 ${data.folded_steps} 步` : '') + '</span>', 'event meta-line');
+    return;
+  }
+  if (kind === 'memory_recalled') {
+    addNode(`<span class="meta-chip">注入 ${data.entries || 0} 条相关记忆</span>`, 'event meta-line');
+    return;
+  }
+  if (kind === 'memory_extracted') {
+    addNode(`<span class="meta-chip">沉淀 ${(data.titles || []).length} 条经验（新增 ${data.added || 0} / 覆盖 ${data.replaced || 0}）</span>`,
+      'event meta-line');
+    return;
+  }
+  if (kind === 'diff_summary' && (data.denied || []).length) {
+    addNode(`<b>有 ${data.denied.length} 处写入被策略拦下</b><div>${escape(data.denied.join('、'))}</div>`, 'event error-card');
+    return;
+  }
   if (kind === 'interrupted') {
     addNode('<b>服务重启，这一轮被打断了</b><div>在下方输入框继续发送即可接着做，之前的经过它都记得。</div>', 'event error-card');
     return;
@@ -283,6 +343,7 @@ function clearStream() {
   resetLive();
   $('stream').innerHTML = '';
   state.pending = [];
+  state.approvals = {};
 }
 
 /* ---------- SSE ---------- */

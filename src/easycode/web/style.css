@@ -364,6 +364,24 @@ a.ghost { display: inline-block; }
 /* ---------- 6. 事件卡 ---------- */
 .error-card { background: var(--danger-soft); border: 1px solid var(--danger-line); border-radius: 10px; padding: 10px 14px; color: var(--red); font-size: 13px; }
 .done-card { color: var(--muted); font-size: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 16px; width: fit-content; }
+/* 危险命令确认卡：等用户点头才执行 */
+.approval-card { border: 1px solid var(--danger-line); background: var(--danger-soft); border-radius: 10px; padding: 10px 14px; font-size: 13px; }
+.approval-card b { color: var(--red); }
+.approval-card .ap-detail { margin: 6px 0 8px; padding: 6px 8px; border-radius: 6px; background: var(--card);
+  border: 1px solid var(--danger-line); color: var(--ink); font-family: var(--mono); font-size: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
+.approval-card .ap-actions { display: flex; gap: 8px; }
+.approval-card .ap-actions button { border: 1px solid var(--line); border-radius: 8px; padding: 4px 14px; font-size: 12px;
+  background: var(--card); color: var(--ink); cursor: pointer; }
+.approval-card .ap-actions .ap-yes { background: var(--green); border-color: var(--green); color: #fff; }
+.approval-card .ap-actions button:disabled { opacity: .45; cursor: default; }
+.approval-card .ap-note { margin-top: 6px; color: var(--muted); font-size: 11px; }
+.approval-card.resolved { background: var(--card); border-color: var(--line); }
+.approval-card.resolved b { color: var(--muted); }
+/* 压缩 / 记忆这类"背后做了什么"的细线提示：看得见，但不占注意力 */
+.meta-line { display: flex; }
+.meta-chip { color: var(--muted); font-size: 11px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 999px; padding: 2px 10px; width: fit-content; }
 
 /* ---------- 7. 输入区（悬浮圆角卡片，与消息流同列居中） ---------- */
 .composer { background: transparent; padding: 6px 26px 16px; }

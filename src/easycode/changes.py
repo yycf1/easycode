@@ -247,7 +247,7 @@ class ChangeTracker:
         return done
 
     def _validate(self, paths: Iterable[str]) -> list[str]:
-        """校验 restore 的路径：必须是相对路径，resolve 后仍落在工作区内（防 .. 与外指符号链接）。"""
+        """校验 restore 的路径：必须是相对路径，resolve 后仍落在工作区内（防 .. 与外指符号链接/junction）。"""
         root = self.workspace.resolve()
         bad: list[str] = []
         normalized: list[str] = []
@@ -262,8 +262,14 @@ class ChangeTracker:
                 clean = str(PurePosixPath(*parts))  # 归一化掉 "//"、"./" 等写法
                 ok = clean not in ("", ".")
             if ok:
-                target = self.workspace.joinpath(*clean.split("/")).resolve()
-                ok = target != root and target.is_relative_to(root)
+                try:
+                    target = self.workspace.joinpath(*clean.split("/")).resolve()
+                except OSError:
+                    # 重解析点解析不了（如指向文件的 junction，Windows 上 realpath 抛
+                    # NotADirectoryError）：无法证明落在工作区内，按不合法路径拒绝
+                    ok = False
+                else:
+                    ok = target != root and target.is_relative_to(root)
             if ok:
                 normalized.append(clean)
             else:

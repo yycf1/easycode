@@ -134,7 +134,27 @@ def cmd_doctor(args):
     return overall(items)
 
 
+def _ensure_utf8_stdio():
+    """把 stdout/stderr 重配成 UTF-8（errors=replace），任何控制台代码页都不崩。
+
+    西文 Windows 的 ANSI 代码页是 cp1252 之类：argparse/doctor 的中文帮助文案
+    一打印就 UnicodeEncodeError 直接退出（产品缺陷，任何西文 Windows 用户可复现）。
+    Python 3.7+ 的 TextIOWrapper.reconfigure 就地改编码即可；流可能为 None
+    （pythonw、已分离进程）或没有 reconfigure（被换成的非文件流对象），跳过；
+    已关闭的流 reconfigure 会抛 ValueError，也按"不帮它"处理。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main():
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="EasyCode — 极简编程 agent（pi 式循环 + 工具 + 沙箱 bash）")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="在指定目录无界面执行一个任务")

@@ -29,14 +29,24 @@ def test_local_shell_env_var_takes_priority(tmp_path, monkeypatch):
 
 
 def test_local_shell_env_var_missing_file_is_ignored(tmp_path, monkeypatch):
-    """EASYCODE_SHELL 指向不存在的文件：忽略它继续往下找，不报错崩溃。"""
+    """EASYCODE_SHELL 指向不存在的文件：忽略它继续往下找，不报错崩溃。
+
+    git 推导用假安装根（monkeypatch _git_install_root）："机器上有 git"不等于
+    "exec-path 推导根下真有 bash.exe"（CI runner 上 which("git") 找得到 git、
+    推导却落到 None），回落逻辑不能依赖本机 Git 的安装位置与布局。
+    """
     missing = str(tmp_path / "definitely-not-here.exe")
     monkeypatch.setenv("EASYCODE_SHELL", missing)
+    fake_root = tmp_path / "GitRoot"
+    (fake_root / "bin").mkdir(parents=True)
+    fake_bash = fake_root / "bin" / "bash.exe"
+    fake_bash.write_bytes(b"")
+    monkeypatch.setattr(runners, "_git_install_root", lambda: str(fake_root))
     result = local_shell()
     assert result != missing
-    if os.name == "nt" and shutil.which("git"):
-        # 回落到 git 推导：本机装了 Git for Windows 时应找到真实存在的 bash.exe
-        assert result and result.endswith("bash.exe") and os.path.isfile(result)
+    if os.name == "nt":
+        # 回落到 git 推导：拿到推导根下真实存在的 bin/bash.exe
+        assert result == str(fake_bash) and os.path.isfile(result)
     else:
         assert result is None
 

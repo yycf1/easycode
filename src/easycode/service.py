@@ -31,7 +31,8 @@ from easycode.tools.builtins import build_registry
 from easycode.runners import make_runner
 
 ACTIVE_STATUS = {"queued", "running", "waiting_approval"}
-TERMINAL_STATUS = {"completed", "error", "cancelled", "max_steps", "max_cost", "max_seconds", "interrupted"}
+TERMINAL_STATUS = {"completed", "error", "cancelled", "max_steps", "max_cost", "max_seconds",
+                   "interrupted", "empty_response"}
 APPROVAL_TIMEOUT = 60   # 秒；超时按拒绝处理，好过让工作线程无限期占着
 
 
@@ -217,7 +218,9 @@ class SessionService:
                                 steer_source=lambda: self.store.take_queued(session_id),
                                 max_steps=max_steps, max_cost=max_cost, max_seconds=max_seconds,
                                 compactor=lambda items: context.compact(
-                                    items, budget=self.context_budget, observed=_observed(client)))
+                                    items, budget=self.context_budget, observed=_observed(client)),
+                                emergency_fold=lambda items: context.fold_history(items,
+                                                                                  keep_recent_turns=1))
         except Exception as error:  # 编排层兜底；循环内部已捕获 provider 异常
             self.store.event(session_id, "error", {"message": str(error)})
             result = {"stop_reason": "provider_error", "error": str(error)}

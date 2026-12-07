@@ -111,7 +111,9 @@ def cmd_run(args):
                             max_steps=args.max_steps, max_cost=args.max_cost,
                             max_seconds=args.max_seconds,
                             compactor=lambda items: context.compact(
-                                items, budget=settings.context_budget, observed=_observed(client)))
+                                items, budget=settings.context_budget, observed=_observed(client)),
+                            emergency_fold=lambda items: context.fold_history(items,
+                                                                              keep_recent_turns=1))
     finally:
         stop = result["stop_reason"] if result else "error"
         store.update(session_id, status=SESSION_STATUS.get(stop, stop),

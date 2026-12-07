@@ -168,6 +168,10 @@ def test_loop_applies_compactor_and_reports_events(tmp_path):
     assert "context_stats" in kinds and "context_compact" in kinds
     compacts = [data for kind, data in events if kind == "context_compact"]
     assert any(data["folded_steps"] > 0 for data in compacts)
+    # context_stats 带折算比例与真实用量（这个脚本客户端没有真实用量 → None）
+    stats_events = [data for kind, data in events if kind == "context_stats"]
+    assert stats_events[0]["chars_per_token"] == 2.5
+    assert stats_events[0]["real_prompt_tokens"] is None
     # 后续模型调用看到的是压缩后的上下文（折叠摘要出现在提示里）
     last_prompt = "\n".join(str(message.get("content") or "") for message in client.seen[-1])
     assert "（历史已折叠" in last_prompt

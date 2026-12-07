@@ -128,6 +128,12 @@ def test_delete_removes_session_and_events(client):
     assert all(session["id"] != created["id"] for session in client.get("/api/sessions").json())
 
 
+def test_empty_response_is_a_terminal_status(client):
+    from easycode.service import ACTIVE_STATUS, TERMINAL_STATUS
+    assert "empty_response" in TERMINAL_STATUS
+    assert "empty_response" not in ACTIVE_STATUS
+
+
 def test_client_gets_max_tokens_and_compactor_gets_observed(client, monkeypatch):
     """service 建客户端时传输出上限；压缩折算用真实用量（脚本客户端没有 → None 退回估算）。"""
     from easycode.service import _observed

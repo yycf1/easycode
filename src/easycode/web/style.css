@@ -273,6 +273,12 @@ a.ghost { display: inline-block; }
 .welcome { margin: auto; max-width: 460px; text-align: center; color: var(--muted); }
 .welcome h1 { font-size: 26px; color: var(--ink); letter-spacing: 1px; margin: 0 0 10px; }
 .welcome-hint { font-size: 12px; }
+/* 欢迎页示例卡：没配模型也能先看一个真实会话怎么干活 */
+.welcome-example { margin: 26px auto 0; max-width: 340px; padding: 16px 18px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--soft); }
+.welcome-example b { color: var(--ink); font-size: 14px; }
+.welcome-example p { font-size: 12px; margin: 8px 0 12px; }
+.welcome-example button:disabled { opacity: .55; cursor: default; }
 .bubble { width: fit-content; max-width: 100%; padding: 10px 14px; border-radius: 12px; overflow-wrap: anywhere; }
 .bubble.user { align-self: flex-end; background: var(--user-bubble); color: var(--user-ink); border-bottom-right-radius: 4px; white-space: pre-wrap; }
 .bubble.user.queued { background: none; border: 1px dashed var(--queued-line); color: var(--accent); }
@@ -363,7 +369,6 @@ a.ghost { display: inline-block; }
 
 /* ---------- 6. 事件卡 ---------- */
 .error-card { background: var(--danger-soft); border: 1px solid var(--danger-line); border-radius: 10px; padding: 10px 14px; color: var(--red); font-size: 13px; }
-.done-card { color: var(--muted); font-size: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 16px; width: fit-content; }
 /* 危险命令确认卡：等用户点头才执行 */
 .approval-card { border: 1px solid var(--danger-line); background: var(--danger-soft); border-radius: 10px; padding: 10px 14px; font-size: 13px; }
 .approval-card b { color: var(--red); }
@@ -382,6 +387,18 @@ a.ghost { display: inline-block; }
 .meta-line { display: flex; }
 .meta-chip { color: var(--muted); font-size: 11px; background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 2px 10px; width: fit-content; }
+
+/* 结果卡：会话终态的安静小结（首行口语 + 一行数据），居中、低视觉重量 */
+.result-card {
+  align-self: center; width: 100%; max-width: 460px; text-align: center;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 18px;
+}
+.result-head { font-size: 13px; font-weight: 600; color: var(--ink); }
+.result-head.bad { color: var(--red); }
+.result-data { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.result-sep { margin: 0 7px; color: var(--line); }
+.result-files { color: inherit; padding: 1px 5px; border-radius: 6px; }
+.result-files:hover { color: var(--accent); background: var(--soft); }
 
 /* ---------- 7. 输入区（悬浮圆角卡片，与消息流同列居中） ---------- */
 .composer { background: transparent; padding: 6px 26px 16px; }
@@ -413,6 +430,9 @@ a.ghost { display: inline-block; }
 #new-task { width: 100%; resize: vertical; min-height: 84px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); color: var(--ink); font: inherit; }
 .dialog-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px; }
 .dialog-grid.four { grid-template-columns: repeat(4, 1fr); }
+/* 对话框里的单行开关（新会话：带上文件清单和搜索工具） */
+.dialog-opt { display: flex; align-items: center; gap: 8px; margin: 12px 0 0; font-size: 13px; color: var(--ink); cursor: pointer; }
+.dialog-opt input { width: 15px; height: 15px; accent-color: var(--green); flex: none; }
 .advanced { margin-top: 12px; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 12px; }
 .advanced summary { font-size: 12px; color: var(--muted); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; align-items: center; }

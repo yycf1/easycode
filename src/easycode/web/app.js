@@ -12,7 +12,8 @@ const state = {
   sessions: [], selected: null, session: null, config: null, providers: [], modelInfo: null,
   live: null, liveBuf: '', eventIds: new Set(), pending: [], stick: true,
   usageList: [], stepCount: 0, sessionFilter: '', approvals: {},
-  changes: { available: false, reason: null, count: null, summary: null, expanded: {} },
+  changes: { available: false, reason: null, count: null, round: null, summary: null, expanded: {} },
+  lastResult: null, roundStartTs: null, lastEventTs: null,
 };
 
 const TERMINAL = new Set(['completed', 'error', 'cancelled', 'max_steps', 'max_cost', 'max_seconds', 'interrupted', 'empty_response']);
@@ -230,7 +231,7 @@ function resolveApproval(data) {
    入口常驻顶栏：有改动报数量，看不了就说明原因；面板数据实时取自改动清单。
    还原沿用会话删除的两步确认（先点一下变成「确认」，再点才执行）。 */
 function resetChangesState() {
-  state.changes = { available: false, reason: null, count: null, summary: null, expanded: {} };
+  state.changes = { available: false, reason: null, count: null, round: null, summary: null, expanded: {} };
 }
 function updateChangesEntry() {
   const button = $('changes-btn');
@@ -242,12 +243,14 @@ function updateChangesEntry() {
   button.innerHTML = `<span class="chg-entry-text">${escape(entry.text)}</span>` +
     (entry.badge ? `<span class="chg-entry-count">${escape(entry.badge)}</span>` : '');
 }
-/* 会话行 / changes_summary 事件共用的轻量状态（只够点亮入口） */
+/* 会话行 / changes_summary 事件共用的轻量状态（只够点亮入口）。
+   round 记下这份摘要属于哪一轮，结果卡只认本轮的改动数。 */
 function setChangesRecord(record) {
   const r = record || {};
   state.changes.available = !!(r.before && r.after);
   state.changes.reason = state.changes.available ? null : (r.reason || null);
   state.changes.count = state.changes.available ? (r.count ?? null) : null;
+  state.changes.round = r.round ?? state.changes.round;
   updateChangesEntry();
 }
 /* 清单接口的完整响应：点亮入口 + 面板开着就重画 */
@@ -352,6 +355,34 @@ async function doRestore(paths) {
   } catch (error) {
     toast(`恢复失败：${error.message}`, 'error');
   }
+}
+
+/* ---------- 结果卡（会话终态的安静小结） ----------
+   首行口语终态 + 一行数据（轮数/调用/用时/花费/改动数，来自会话行已有字段）。
+   出现时机：流安静收尾时本轮确到终态，取会话行最新值画一张；历史回放时按事件流
+   扫描把历次终态各画一张。同一终态（同轮同状态）只画一张，续跑后旧卡留在原地。 */
+function appendResultCard(status, data) {
+  const node = addNode(resultCardHTML(status, data), 'event result-card');
+  const files = node.querySelector('[data-result-files]');
+  if (files) files.onclick = openChangesDialog;  // 与顶栏改动入口同一个弹窗
+  return node;
+}
+/* 流收尾：本轮确到终态才出卡。回放已画过的同一终态（同轮同状态）不再重画。 */
+async function announceOutcome() {
+  const sessionId = state.selected;
+  if (!sessionId) return;
+  const session = await api(`/api/sessions/${sessionId}`).catch(() => null);
+  if (!session || state.selected !== sessionId || !TERMINAL.has(session.status)) return;
+  statusChip(session);  // 顶栏状态与输入框提示一并落到终态
+  if (state.lastResult && state.lastResult.round === session.round
+    && state.lastResult.status === session.status) return;
+  state.lastResult = { status: session.status, round: session.round };
+  const seconds = state.roundStartTs != null && state.lastEventTs != null
+    ? Math.max(0, state.lastEventTs - state.roundStartTs) : null;
+  appendResultCard(session.status, {
+    round: session.round, calls: session.calls, seconds, cost: session.cost,
+    changesCount: state.changes.round === session.round ? state.changes.count : null,
+  });
 }
 
 /* ---------- 事件流渲染 ---------- */
@@ -481,10 +512,7 @@ function appendEvent(kind, data) {
     addNode(`<b>执行出错</b><div>${escape(data.message || '')}</div>`, 'event error-card');
     return;
   }
-  if (kind === 'done') {
-    addNode(`<span>本轮结束 · ${escape(STATUS_LABEL[data.stop_reason] || data.stop_reason)}</span>`, 'event done-card');
-    return;
-  }
+  // done 事件本身不再画小药丸：终态小结统一由结果卡在流收尾时给出
 }
 function clearStream() {
   resetLive();
@@ -498,6 +526,13 @@ let source = null;
 function closeSource() {
   if (source) { source.close(); source = null; }
 }
+/* 每个事件都带落库时刻：记下本轮的起点与最新时刻，结果卡的「用时」从这里来。
+   续跑指令（user_message）开启新一轮；本轮第一个事件也可以是起点。 */
+function trackRoundTime(envelope) {
+  if (envelope == null || typeof envelope.created !== 'number') return;
+  state.lastEventTs = envelope.created;
+  if (envelope.kind === 'user_message' || state.roundStartTs == null) state.roundStartTs = envelope.created;
+}
 function openStream(sessionId, after) {
   closeSource();
   state.eventIds = new Set();
@@ -508,7 +543,13 @@ function openStream(sessionId, after) {
   source.onmessage = (event) => {
     const envelope = JSON.parse(event.data);
     if (envelope.kind === 'open' || envelope.kind === 'heartbeat') return;
-    if (envelope.kind === 'close') { closeSource(); refreshSessions().catch(() => {}); return; }
+    if (envelope.kind === 'close') {
+      closeSource();
+      announceOutcome().catch(() => {});
+      refreshSessions().catch(() => {});
+      return;
+    }
+    trackRoundTime(envelope);
     if (state.eventIds.has(envelope.id)) return;
     state.eventIds.add(envelope.id);
     if (state.eventIds.size > 4000) state.eventIds = new Set([...state.eventIds].slice(-2000));
@@ -548,6 +589,9 @@ async function openSession(sessionId) {
   state.session = session;
   state.usageList = [];
   state.stepCount = 0;
+  state.lastResult = null;
+  state.roundStartTs = null;
+  state.lastEventTs = null;
   resetChangesState();
   setChangesRecord(session.changes);
   if ($('changes-dialog').open) $('changes-dialog').close();
@@ -570,8 +614,14 @@ async function openSession(sessionId) {
   for (const event of events) {
     if (event.kind === 'usage') { state.usageList.push(event.data); renderUsage(event.data); continue; }
     if (event.kind === 'message_delta') continue;  // 回放跳过增量，直接看定稿
+    trackRoundTime(event);
     appendEvent(event.kind, event.data);
   }
+  // 历次终态各补一张结果卡（旧结果卡留在原地，续跑的新终态之后再出一张）
+  const cards = resultCardsFromEvents(events);
+  for (const card of cards) appendResultCard(card.status, card);
+  const lastCard = cards[cards.length - 1];
+  if (lastCard) state.lastResult = { status: lastCard.status, round: lastCard.round };
   const lastId = events.length ? events[events.length - 1].id : 0;
   openStream(sessionId, lastId);
   scrollStream(true);
@@ -586,14 +636,32 @@ function showWelcome() {
   $('export-btn').classList.add('hidden');
   $('stream').innerHTML = `<div class="welcome"><h1>EasyCode</h1>
     <p>给它一个文件夹和一句任务，它会自己读代码、改文件、跑命令，做完用中文向你汇报。</p>
-    <p class="welcome-hint">点左侧「＋ 新会话」开始；它工作时你随时都能打字补充要求，它做完手头这步就会照办。</p></div>`;
+    <p class="welcome-hint">点左侧「＋ 新会话」开始；它工作时你随时都能打字补充要求，它做完手头这步就会照办。</p>
+    ${welcomeExampleCardHTML()}</div>`;
   refreshSessions().catch(() => {});
 }
 
+/* ---------- 示例会话：一键导入包内真实录制（已匿名化）的会话并打开 ----------
+   没配模型也能用；按钮在静态欢迎区和重画的欢迎区都可能出现，走事件委托。 */
+async function openExampleSession() {
+  const button = $('example-btn');
+  if (button) button.disabled = true;
+  try {
+    const session = await api('/api/sessions/example', { method: 'POST', body: '{}' });
+    await refreshSessions();
+    await openSession(session.id);
+  } catch (error) {
+    toast(`打开示例会话失败：${error.message}`, 'error');
+    if (button) button.disabled = false;
+  }
+}
+
 /* ---------- 新会话对话框 ---------- */
+const FILE_TOOLS_KEY = 'easycode-file-tools';  // 记住上次要不要带上文件清单和搜索工具
 function openDialog(prefill) {
   $('new-error').textContent = '';
   $('new-task').value = prefill || '';
+  $('new-file-tools').checked = localStorage.getItem(FILE_TOOLS_KEY) === '1';
   $('docker-warn').classList.toggle('hidden', !!(state.config && state.config.docker_installed));
   $('new-browse').classList.toggle('hidden', !(state.config && state.config.directory_picker));
   $('new-dialog').showModal();
@@ -610,7 +678,7 @@ async function createSession() {
   const payload = {
     cwd: $('new-cwd').value.trim(), task: $('new-task').value.trim(),
     backend: $('new-backend').value,
-    tools: $('new-tools').value.split(',').map((s) => s.trim()).filter(Boolean),
+    tools: newSessionTools($('new-tools').value, $('new-file-tools').checked),
     ...(advanced ? {
       max_steps: Math.max(1, Number($('new-max-steps').value) || 200),
       max_cost: Number($('new-max-cost').value) > 0 ? Number($('new-max-cost').value) : null,
@@ -726,6 +794,7 @@ $('scrim').onclick = closeMobileSidebar;
 
 /* ---------- 复制按钮（事件委托） ---------- */
 document.addEventListener('click', async (e) => {
+  if (e.target.closest('#example-btn')) { openExampleSession(); return; }
   const button = e.target.closest('[data-copy]');
   if (!button) return;
   const pre = button.parentElement.querySelector('pre');
@@ -766,6 +835,9 @@ $('new-session').onclick = () => openDialog('');
 $('new-cancel').onclick = () => $('new-dialog').close();
 $('new-create').onclick = createSession;
 $('new-browse').onclick = browseDirectory;
+$('new-file-tools').onchange = function () {
+  localStorage.setItem(FILE_TOOLS_KEY, this.checked ? '1' : '0');  // 下次开对话框还记得
+};
 $('cancel-btn').onclick = async () => {
   if (!state.selected) return;
   try { await api(`/api/sessions/${state.selected}/cancel`, { method: 'POST', body: '{}' }); }

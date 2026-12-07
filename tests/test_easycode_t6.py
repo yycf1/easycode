@@ -131,7 +131,7 @@ def test_model_test_connection_reports_by_status_only(model_client, monkeypatch)
 def test_put_model_requires_a_key_when_none_saved(model_client):
     response = model_client.put("/api/model", json={
         "model": "m", "base_url": "https://api.invalid/v1", "api_key": ""})
-    assert response.status_code == 400 and "API Key" in response.json()["detail"]
+    assert response.status_code == 400 and "密钥" in response.json()["detail"]
 
 
 def test_pick_directory_reports_platform_limitation(model_client, monkeypatch):

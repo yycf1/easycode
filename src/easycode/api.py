@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from easycode.service import TERMINAL_STATUS, SessionService
 from easycode.settings import Settings
 
 WEB_DIR = Path(__file__).parent / "web"
+
+EXAMPLE_WORKSPACE = "示例（只读）"   # 示例会话的工作区标记名：没有真实目录，也不该有
 
 CHANGES_TEXT_LIMIT = 200_000    # 单侧文件文本的字符上限，超出截断并置 *_truncated
 CHANGES_PATCH_LIMIT = 400_000   # 补丁文本的字符上限
@@ -243,6 +246,50 @@ def create_app(settings=None):
         service.cancel(session_id)
         return {"cancelling": True}
 
+    # ---- 示例会话：包内真实录制（已匿名化）的一键导入 -----------------------------------
+
+    def _load_example():
+        """读包内示例会话文件：首行是会话元数据，其余逐条是事件（导出格式）。"""
+        path = WEB_DIR / "examples" / "demo-session.jsonl"
+        if not path.exists():
+            raise HTTPException(404, "示例会话文件没有随包带上。")
+        entries = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                entries.append(json.loads(line))
+        if not entries or entries[0].get("kind") != "session":
+            raise HTTPException(500, "示例会话文件的首行不是会话元数据。")
+        return entries[0].get("data") or {}, entries[1:]
+
+    @app.post("/api/sessions/example", status_code=201)
+    def session_example():
+        """一键导入包内示例会话：建一条终态会话行，事件按原序带原时刻写入。
+
+        时间戳保留原值——结果卡的用时按事件时刻差算，重排会归零；会话行的
+        created 仍是导入时刻（侧栏「刚刚」）。不做防重导入：点几次就多几份，
+        删除照常；改动记录没有快照，改动面板走正常的不可用降级。
+        """
+        meta, events = _load_example()
+        task = str(meta.get("task") or meta.get("title") or "示例会话")
+        session_id = uuid.uuid4().hex[:16]
+        service.store.create(session_id, {
+            "title": f"示例 · {task}"[:80], "task": task,
+            "workspace": EXAMPLE_WORKSPACE,
+            "model": meta.get("model"), "backend": meta.get("backend", "local"),
+            "tools": meta.get("tools") or [], "round": meta.get("round", 1),
+            "limits": meta.get("limits") or {"max_steps": 200, "max_cost": None,
+                                             "max_seconds": 1800, "command_timeout": 60},
+            "tokens": meta.get("tokens") or {"prompt": 0, "completion": 0},
+            "cached_tokens": meta.get("cached_tokens", 0),
+            "cost": meta.get("cost"), "calls": meta.get("calls", 0),
+            "example": True,
+            "changes": {"before": None, "after": None, "reason": "example", "count": None}})
+        for event in events:
+            service.store.event(session_id, str(event.get("kind") or "probe"),
+                                event.get("data") or {}, created=event.get("created"))
+        service.store.update(session_id, status="completed")
+        return service.store.get(session_id)
+
     # ---- 会话改动记录：清单 / 单文件内容与补丁 / 还原 ---------------------------------
 
     def _changes_context(session_id):
@@ -326,7 +373,7 @@ def create_app(settings=None):
         current = read_env_config(settings.env_path)
         api_key = body.api_key.strip() or current[API_KEY_KEY] or settings.api_key
         if not api_key:
-            raise HTTPException(400, "请填写 API Key。")
+            raise HTTPException(400, "请填写密钥。")
         values = write_env_config(settings.env_path, model=body.model.strip(),
                                   base_url=body.base_url.strip().rstrip("/"), api_key=api_key)
         apply_to_process(values)

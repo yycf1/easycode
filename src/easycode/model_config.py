@@ -53,21 +53,21 @@ PROVIDERS = [
      "key_url": "https://platform.deepseek.com/api_keys", "note": "稳定的 chat/reasoner 别名；服务端自动前缀缓存"},
     {"id": "siliconflow", "name": "SiliconFlow 硅基流动", "base_url": "https://api.siliconflow.cn/v1",
      "models": ["deepseek-ai/DeepSeek-V3.2", "Qwen/Qwen3-32B", "Qwen/Qwen2.5-72B-Instruct"],
-     "key_url": "https://cloud.siliconflow.cn/account/ak", "note": "须支持原生 tool calling"},
+     "key_url": "https://cloud.siliconflow.cn/account/ak", "note": "须支持工具调用"},
     {"id": "zhipu", "name": "智谱 GLM", "base_url": "https://open.bigmodel.cn/api/paas/v4",
      "models": ["glm-4.6", "glm-4.5", "glm-4-flash"],
      "key_url": "https://open.bigmodel.cn/usercenter/apikeys", "note": "兼容模式地址"},
     {"id": "dashscope", "name": "阿里云百炼", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
      "models": ["qwen-plus", "qwen-max", "qwen3.8-flash"],
-     "key_url": "https://bailian.console.aliyun.com/?apiKey=1#/api-key", "note": "兼容模式地址；隐式上下文缓存"},
+     "key_url": "https://bailian.console.aliyun.com/?apiKey=1#/api-key", "note": "兼容模式地址；重复内容会自动省下用量"},
     {"id": "moonshot", "name": "Moonshot Kimi", "base_url": "https://api.moonshot.cn/v1",
      "models": ["kimi-k2-0905-preview", "moonshot-v1-8k"],
      "key_url": "https://platform.moonshot.cn/console/api-keys", "note": ""},
     {"id": "openai", "name": "OpenAI", "base_url": "https://api.openai.com/v1",
      "models": ["gpt-4o", "gpt-4o-mini"],
      "key_url": "https://platform.openai.com/api-keys", "note": "需要可访问的境外网络"},
-    {"id": "custom", "name": "自定义兼容接口", "base_url": "", "models": [],
-     "key_url": "", "note": "任何兼容 Chat Completions 且支持原生 tool calling 的接口"},
+    {"id": "custom", "name": "自定义兼容服务", "base_url": "", "models": [],
+     "key_url": "", "note": "任何兼容 Chat Completions 且支持工具调用的服务"},
 ]
 
 
@@ -151,7 +151,7 @@ def test_connection(base_url, api_key, model, *, client=None, timeout=12):
             json={"model": model, "messages": [{"role": "user", "content": "连接测试，请只回复：ok"}],
                   "temperature": 0, "max_tokens": 512})
     except httpx.HTTPError:
-        return {"ok": False, "message": "无法连接接口；请检查网络、地址与代理设置。", "latency_ms": None}
+        return {"ok": False, "message": "连不上服务；请检查网络与地址，或稍后再试。", "latency_ms": None}
     finally:
         if owned:
             client.close()
@@ -163,9 +163,9 @@ def test_connection(base_url, api_key, model, *, client=None, timeout=12):
             return {"ok": True, "message": f"连接成功，模型 {model} 已响应。", "latency_ms": latency}
         if message.get("reasoning_content"):
             return {"ok": True, "message": f"连接成功，模型 {model} 已响应（思考型输出）。", "latency_ms": latency}
-        return {"ok": False, "message": "接口可达，但响应缺少 choices/message 内容；请确认是 Chat Completions 接口。",
+        return {"ok": False, "message": "地址能连上，但回复的内容格式不对；请确认这是兼容服务的地址。",
                 "latency_ms": latency}
     reasons = {401: "密钥无效或未授权（HTTP 401）。", 403: "密钥无权访问该模型（HTTP 403）。",
-               404: "接口地址或模型名不存在（HTTP 404）。", 429: "触发限流（HTTP 429）；连接本身有效，可稍后重试。"}
+               404: "服务地址或模型名不存在（HTTP 404）。", 429: "触发限流（HTTP 429）；连接本身有效，可稍后重试。"}
     return {"ok": False, "message": reasons.get(response.status_code,
-            f"接口返回 HTTP {response.status_code}；未保存响应正文。"), "latency_ms": latency}
+            f"服务返回 HTTP {response.status_code}；未保存响应正文。"), "latency_ms": latency}

@@ -330,6 +330,7 @@ const CHANGES_REASONS = {
   too_many_files: '工作文件夹内容太多，这次改动看不了。',
   timeout: '文件太多，没能在限定时间内整理出改动，先看不了。',
   git_error: '记录改动时出了点问题，这次改动看不了。',
+  example: '这是示例会话，没有真实文件可记，改动看不了。',
 };
 function changesReasonText(reason) {
   return CHANGES_REASONS[reason] || '这次改动没记下来，暂时看不了。';
@@ -374,6 +375,115 @@ function changesRowHTML(file, expanded) {
     `<span class="chg-badge ${info.cls}">${escape(info.label)}</span></button>` +
     `<button class="chg-restore" data-restore="${escape(path)}" title="把这个文件恢复成会话开始前的样子">恢复这个文件</button>` +
     body + '</div>';
+}
+
+/* ---------- 结果卡（会话终态的小结卡）：纯数据函数（终态文案映射 / 数据行拼装 /
+   事件流扫描），供 app.js 与测试用。这里产出的文案会直接进界面，不得出现专业词汇。 ---------- */
+/* 终态 → 口语一句话；未知终态兜底，不抛错 */
+const RESULT_HEADLINES = {
+  completed: '做完了', error: '出了点问题', cancelled: '停掉了', interrupted: '上次中断了',
+  empty_response: '没有收到回复', max_steps: '它到了步数上限', max_cost: '它到了用量上限',
+  max_seconds: '它到了时间上限',
+};
+function resultHeadline(status) {
+  return RESULT_HEADLINES[status] || '这一轮结束了';
+}
+/* 不好看的终态标红（与顶栏状态色的口径一致：completed 之外都算问题） */
+function resultHeadIsBad(status) {
+  return status !== 'completed';
+}
+/* 秒 → 短时长：42s / 5m30s / 2h05m */
+function resultDuration(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+}
+/* 数据行：固定顺序「共 N 轮 ｜ M 次调用 ｜ 用时 X ｜ 花费 ¥Y ｜ 改了 Z 个文件」；
+   花费估算缺失整段不出现；改动数缺失或为 0 都说「这次没改文件」 */
+function resultDataParts(data) {
+  const d = data || {};
+  const parts = [];
+  if (d.round != null) parts.push(`共 ${d.round} 轮`);
+  if (d.calls != null) parts.push(`${d.calls} 次调用`);
+  if (d.seconds != null) parts.push(`用时 ${resultDuration(d.seconds)}`);
+  if (d.cost != null) parts.push(`花费 ¥${Number(d.cost).toFixed(4)}`);
+  parts.push(d.changesCount ? `改了 ${d.changesCount} 个文件` : '这次没改文件');
+  return parts;
+}
+/* 结果卡 HTML：首行口语终态 + 一行数据；末段（改动文件）是按钮，点了打开改动面板 */
+function resultCardHTML(status, data) {
+  const parts = resultDataParts(data);
+  const head = `<span class="result-head${resultHeadIsBad(status) ? ' bad' : ''}">${escape(resultHeadline(status))}</span>`;
+  const last = parts.length - 1;
+  const cells = parts.map((part, i) => i === last
+    ? `<button type="button" class="result-files" data-result-files title="点开看看这次改了什么">${escape(part)}</button>`
+    : `<span>${escape(part)}</span>`).join('<span class="result-sep">｜</span>');
+  return `<div class="result-card">${head}<div class="result-data">${cells}</div></div>`;
+}
+/* 事件流扫描 → 每轮终态的结果卡数据（历史回放用），按出现顺序返回。
+   轮次从 user_message（续跑指令）切分；每轮的调用数/花费取该轮用量累计的最后一条
+   （每轮各自从零累计）；改动数取该轮收尾摘要的 count，没有就 null。
+   终态事件三种：done（带停止原因）/ interrupted（服务重启）/ error（执行出错）。 */
+function resultCardsFromEvents(events) {
+  const list = Array.isArray(events) ? events : [];
+  const changesByRound = {};
+  for (const event of list) {
+    if (event && event.kind === 'changes_summary') {
+      const data = event.data || {};
+      if (data.round != null) changesByRound[data.round] = data.count ?? null;
+    }
+  }
+  const cards = [];
+  let round = 1, startTs = null, calls = null, cost = null;
+  for (const event of list) {
+    if (!event) continue;
+    const created = event.created;
+    if (startTs == null && created != null) startTs = created;
+    if (event.kind === 'user_message') {
+      round += 1; startTs = created; calls = null; cost = null;
+      continue;
+    }
+    if (event.kind === 'usage') {
+      const data = event.data || {};
+      calls = data.calls ?? calls;
+      cost = data.cost ?? cost;
+    }
+    const status = event.kind === 'done' ? (event.data || {}).stop_reason
+      : event.kind === 'interrupted' ? 'interrupted'
+      : event.kind === 'error' ? 'error' : null;
+    if (!status) continue;
+    cards.push({
+      status, round, calls, cost,
+      seconds: startTs != null && created != null ? Math.max(0, created - startTs) : null,
+      changesCount: Object.prototype.hasOwnProperty.call(changesByRound, round) ? changesByRound[round] : null,
+    });
+    startTs = null;  // 本轮到此为止，下一个事件起算下一轮
+  }
+  return cards;
+}
+
+/* ---------- 新会话请求的工具清单：纯函数（对话框开关用） ----------
+   输入框有内容就以它为准；为空时按默认四件套（与后端默认一致，见占位提示）。
+   勾了「带上文件清单和搜索工具」就在后面补上 ls/grep（后端本来就支持，默认不带），
+   已在清单里的不重复加。 */
+function newSessionTools(raw, withFileTools) {
+  const names = String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const tools = names.length ? names : (withFileTools ? ['read', 'bash', 'edit', 'write'] : []);
+  if (withFileTools) {
+    for (const name of ['ls', 'grep']) {
+      if (!tools.includes(name)) tools.push(name);
+    }
+  }
+  return tools;
+}
+
+/* ---------- 欢迎页示例卡（纯函数）：没配模型也能先看一个真实录制的会话 ----------
+   按钮点击由 app.js 的事件委托接（静态欢迎区与重画的欢迎区共用同一份文案）。 */
+function welcomeExampleCardHTML() {
+  return `<div class="welcome-example"><b>先看个例子</b>` +
+    `<p>这是一个真实录制的会话，看看它是怎么读代码、改文件、跑命令的。</p>` +
+    `<button type="button" id="example-btn" class="primary">打开示例会话</button></div>`;
 }
 
 /* ---------- 工具块（pending → result 原位替换，由 app.js 编排） ---------- */

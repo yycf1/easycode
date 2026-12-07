@@ -104,9 +104,9 @@ class SessionService:
         try:
             runner = make_runner(backend, allow_local=backend == "local")
         except Exception as error:
-            raise ValueError(f"执行后端不可用：{error}")
+            raise ValueError(f"这种运行方式起不来：{error}")
         if not self.settings.model_ready:
-            raise ValueError("未配置模型：请在 .env 设置 EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY。")
+            raise ValueError("还没配置模型：点左下角打开模型设置，填好就能开始。")
         session_id = uuid.uuid4().hex[:16]
         cancel = threading.Event()
         self.cancels[session_id] = cancel
@@ -141,9 +141,9 @@ class SessionService:
             runner = make_runner(session.get("backend", "docker"),
                                  allow_local=session.get("backend") == "local")
         except Exception as error:
-            raise ValueError(f"执行后端不可用：{error}")
+            raise ValueError(f"这种运行方式起不来：{error}")
         if not self.settings.model_ready:
-            raise ValueError("未配置模型：请在 .env 设置 EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY。")
+            raise ValueError("还没配置模型：点左下角打开模型设置，填好就能开始。")
         workspace = Path(session["workspace"])
         memories = self._recall(session_id, workspace, f"{session.get('task') or ''}\n{text}")
         # 本轮指令在重建时还没写入事件流，从 extra_user 传入补在末尾（相邻 user 会
@@ -422,7 +422,7 @@ class SessionService:
             raise ValueError(f"改动记录不可用（原因：{record.get('reason') or '未知'}），无法还原。")
         tracker = self.open_tracker(session["workspace"], session_id)
         if tracker is None:
-            raise ValueError("快照记录不可用（无法打开快照仓库），无法还原。")
+            raise ValueError("改动记录的存档打不开，无法还原。")
         if restore_all:
             targets = [item["path"] for item in tracker.changes(before, after)]
         else:

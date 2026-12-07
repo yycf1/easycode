@@ -10,7 +10,6 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-import easycode.memory as memory
 from easycode.memory import (HEADER, Entry, MemoryStore, _tokens, extract, parse_entries,
                              summary_view, worth_distilling)
 from easycode.prompt import system_prompt

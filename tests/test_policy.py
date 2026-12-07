@@ -76,6 +76,7 @@ NEED_CONFIRM_COMMANDS = [
     "git clean -fdx",
     "git clean -fd",
     "git clean -f build",
+    "git clean --force -d",                   # 长选项写法
     # Windows / PowerShell 递归删除
     "Remove-Item -Recurse -Force src",
     "Remove-Item src -Recurse",
@@ -90,14 +91,29 @@ NEED_CONFIRM_COMMANDS = [
     "git restore .",
     # 强制删分支 / 删远端分支
     "git branch -D main",
+    "git branch --delete --force main",       # 长选项组合
     "git push origin --delete main",
+    "git push -d topic",                      # --delete 的短写
     "git push origin :main",
+    "git push --mirror origin",               # 镜像推送会覆盖并删除远端引用
+    # 强推的等价写法（--force-with-lease 与 --force 混用不漏）
+    "git push origin +main",                  # + 前缀 refspec 就是强推
+    "git push -uf origin main",               # 合并短选项里的 f
+    "git push --force-with-lease --force origin main",
+    "git push --force --force-with-lease origin",
     # 丢弃贮藏
     "git stash drop",
     "git stash clear",
     # find 批量删除
     "find . -name \"*.pyc\" -delete",
     "find . -type f -exec rm {} +",
+    # 整棵工作区丢弃的等价写法
+    "git checkout -- ./",
+    "git restore :/",
+    # 引号外的 ssh 也是执行入口
+    "ssh some-host \"rm -rf /data\"",
+    # heredoc 正文（引导行有 python 入口）
+    "python - <<'EOF'\nimport shutil\nshutil.rmtree('build')\nEOF",
     # 引号内的破坏代码（引号外有解释器入口）
     "python -c \"import shutil; shutil.rmtree('src')\"",
     "python -c 'import os; os.system(\"rm -rf build\")'",
@@ -115,18 +131,30 @@ NEED_CONFIRM_COMMANDS = [
 ALLOW_COMMANDS = [
     "git push --force-with-lease origin main",
     "git push origin main --force-with-lease=main",
+    "git push origin main --force-with-lease=main:abc123",
+    "git push --force-with-lease=refs/heads/main:abc123 origin main",
+    "git push -u origin feature",
+    "git push --follow-tags origin feature",
+    "git push origin feature",
     "echo \"rm -rf /\"",
     "git commit -m 'fix shutdown bug'",
     "pytest tests/test_reboot.py",
     "echo 'git reset --hard is dangerous'",
     "rm -r build",
+    "rm -i -r build",
     "rm build/a.tmp",
+    "rm -f a.tmp",
     "git checkout -- src/app.py",
+    "git restore src/app.py",
     "git clean -n",
+    "git clean -nd",
     "find . -name \"*.py\"",
     "git branch -d topic",
     "git add .",
     "pytest -q",
+    # 引号外的 ssh 入口不会把引号内的安全命令误伤
+    "ssh host \"ls -la\"",
+    "ssh -t host \"tail -f log\"",
 ]
 
 
@@ -193,6 +221,9 @@ def test_quoted_text_is_plain_unless_an_interpreter_leads():
     ".github/workflows/ci.yml",
     ".git/hooks/pre-commit",
     ".env.local",
+    "config/.env",              # .env 在子目录同样放密钥，任意深度都保护
+    "frontend/.env.local",
+    "a/b/.env.production",
     "tests/test_a.py",
     "pyproject.toml",
     "setup.py",
@@ -206,6 +237,10 @@ def test_structured_default_rules_protect(path):
     ".env.example",             # 示例文件不保护
     ".env.sample",
     ".env.template",
+    "config/.env.example",      # 示例文件在任意深度都放行
+    "frontend/.env.sample",
+    "web/.env.template",
+    "src/pyproject.toml",       # 依赖声明只在根目录保护
     "src/app.py",
     "docs/a.md",
     "latest_x.py",              # 不匹配 test_*.py（前缀是 latest）

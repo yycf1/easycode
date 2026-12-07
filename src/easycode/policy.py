@@ -4,14 +4,15 @@
 
 1. 写保护——按路径**结构**判断：任意一层叫 `tests`/`test` 的目录、测试文件命名
    （`test_*.py` / `*_test.py` / `*.spec.ts` / `conftest.py` 等）、根目录的依赖与
-   测试配置、`.github/**`、`.git/**`、`.env*`（示例文件除外）默认只读。
+   测试配置、`.github/**`、`.git/**`、任意深度的 `.env*`（示例文件除外）默认只读。
    拒写把错误文本当成工具结果回喂，模型自己换路径或向你请示，不崩循环。
 2. 危险命令——规则表命中就转人工确认：`approval_request` 事件 + 循环阻塞等点头，
    超时按拒绝处理（宁可让 agent 换个做法，也不替用户按下破坏性回车）。
-   命令先按引号拆分：引号外没有解释器入口（python/bash/eval/xargs…）时，引号内
+   命令先按引号拆分：引号外没有解释器入口（python/bash/ssh/eval/xargs…）时，引号内
    只是普通文字（`echo "rm -rf /"` 不该弹卡）；有入口才递归进引号里查（最多 3 层，
-   `python -c 'os.system("rm -rf build")'` 这类套壳藏不住）。`--force-with-lease`
-   是比 `--force` 更安全的强推方式，放行。
+   `python -c 'os.system("rm -rf build")'` 这类套壳藏不住）。heredoc 的引导行有入口
+   时，正文也按引号内代码查。`--force-with-lease` 是带保险的强推，单独使用放行；
+   和 `--force` / `-f` 混用仍拦（先把 lease 形式从段里剔除，再查剩余的强推标记）。
 3. diff 边界——每轮把实际写过的路径与允许集合比对，越界进 `diff_summary` 标红。
 
 注意：策略是"减小误伤"，不是沙箱。真隔离靠 containers（runners.py），这两层不互相
@@ -38,7 +39,7 @@ DEFAULT_RULE_NAME = "默认只读规则（测试/依赖声明/CI/密钥）"
 
 
 def _default_protected(path: str) -> bool:
-    """路径结构判断：目录层、文件名模式、根目录配置、.github/.git/.env。"""
+    """路径结构判断：目录层、文件名模式、根目录配置、.github/.git、任意深度的 .env。"""
     low = path.lower()
     parts = low.split("/")
     if parts[0] in (".git", ".github"):
@@ -46,11 +47,11 @@ def _default_protected(path: str) -> bool:
     dirs, name = parts[:-1], parts[-1]
     if any(d in _DEFAULT_DIR_NAMES for d in dirs):
         return True
-    if not dirs:
-        if name in _DEFAULT_ROOT_FILES:
-            return True
-        if name == ".env" or (name.startswith(".env.") and name not in _ENV_SAMPLE_NAMES):
-            return True
+    if not dirs and name in _DEFAULT_ROOT_FILES:
+        return True
+    # .env / .env.* 放密钥，前端或子目录里的同样要保护；示例文件（.env.example 等）放行
+    if name == ".env" or (name.startswith(".env.") and name not in _ENV_SAMPLE_NAMES):
+        return True
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in _DEFAULT_NAME_PATTERNS)
 
 
@@ -59,7 +60,7 @@ def _default_protected(path: str) -> bool:
 # 解释器/执行入口：引号外出现这些词时，才对引号内的内容递归检查（最多 3 层）。
 _INTERPRETER_RE = re.compile(
     r"(?<![\w.])((?:python3?|py|node|deno|bun|zsh|bash|sh|powershell|pwsh|cmd|perl|ruby"
-    r"|php|eval|xargs)|os\.system|subprocess)(?![\w])", re.I)
+    r"|php|eval|xargs|ssh)|os\.system|subprocess)(?![\w])", re.I)
 
 _QUOTE_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'')
 _SEGMENT_SPLIT = r"[;&|\n]"
@@ -101,38 +102,80 @@ def _rm_forced_recursive(segment) -> bool:
     return False
 
 
-def _git_push_forced(segment) -> bool:
-    """真正的强推（--force / -f）。--force-with-lease 是带保险的强推，放行；
-    注意它含有 --force 子串，必须先排除再判。"""
+def _short_letters(part: str, value_takers: str = "") -> str:
+    """短选项合并写法里的字母（`-uf` → `uf`）。value_takers 里的字母带值，
+    其后的字符是值、不再当选项字母看（`-u` / `-o` 这类不能误伤）。"""
+    letters = []
+    for token in part.split():
+        if not token.startswith("-") or token.startswith("--"):
+            continue
+        for ch in token[1:]:
+            letters.append(ch)
+            if ch.lower() in value_takers:
+                break
+    return "".join(letters)
+
+
+def _strip_force_with_lease(part: str) -> str:
+    """剔除 --force-with-lease（含 --force-with-lease=... 带值形式）后剩余的 token，
+    剩余部分里再找 --force / -f / +refspec——单独用 lease 放行，混用仍拦。"""
+    return " ".join(token for token in part.split()
+                    if not token.lower().startswith("--force-with-lease"))
+
+
+def _git_reason(segment) -> str:
+    """git 子命令的强推 / 删远端分支 / 删分支 / 清理 / 丢工作区判定（空串放行）。
+
+    强推 = --force、短选项里的 -f（含 -uf 合并写法）、`+` 前缀 refspec；
+    `--force-with-lease` 先剔除再判，同段混用不漏。小写 -d / --delete 是删远端分支；
+    --mirror 会强推并删掉远端多余引用。branch 是 --delete+--force 组合或 -D；
+    clean 必须带 --force / -f（-n 是预演，放行）；checkout/restore 的路径是
+    `.`、`./`、`:/` 时整棵工作区被丢弃，单文件路径放行。
+    """
     for part in re.split(_SEGMENT_SPLIT, segment):
-        if not re.search(r"\bgit\s+push\b", part, re.I):
-            continue
-        if "--force-with-lease" in part.lower():
-            continue
-        if re.search(r"--force\b|\s-f\b|-{2,}f\b", part, re.I):
-            return True
-    return False
+        low = part.lower()
+        if re.search(r"\bgit\s+push\b", part, re.I):
+            rest = _strip_force_with_lease(part)
+            if (re.search(r"(?<![\w-])--force(?![\w-])", rest, re.I)
+                    or "f" in _short_letters(rest, "o").lower()
+                    or any(token.startswith("+") and token[1:2] != "-"
+                           for token in rest.split())):
+                return "强推远端"
+            if "--mirror" in low:
+                return "镜像推送会覆盖并删除远端引用"
+            if (re.search(r"(?<![\w-])--delete(?![\w-])", low)
+                    or "d" in _short_letters(rest, "o").lower()):
+                return "删除远端分支"
+            # 冒号 refspec 删远端分支（带 --force-with-lease 的段在上面已判过，不重复拦）
+            if re.search(r"\bgit\s+push\b(?![^;&|\n]*--force-with-lease)[^;&|\n]*\s:[^\s/]*\S",
+                         part, re.I):
+                return "删除远端分支"
+        elif re.search(r"\bgit\s+branch\b", part, re.I):
+            shorts = _short_letters(part, "u").lower()
+            has_delete = "d" in shorts or re.search(r"(?<![\w-])--delete(?![\w-])", low)
+            has_force = "f" in shorts or re.search(r"(?<![\w-])--force(?![\w-])", low)
+            if re.search(r"\s-D\b", part) or (has_delete and has_force):
+                return "强制删除分支"
+        elif re.search(r"\bgit\s+clean\b", part, re.I):
+            if re.search(r"(?<![\w-])--force(?![\w-])", low) or "f" in _short_letters(part, "e").lower():
+                return "强制清理未跟踪文件"
+        elif re.search(r"\bgit\s+(?:checkout|restore)\b", part, re.I):
+            if any(token in (".", "./", ".\\", ":/") for token in part.split()):
+                return "丢弃整个工作区改动"
+    return ""
 
 
 def _segment_reason(segment, from_quote: bool) -> str:
     """单段命令的命中原因（空串表示放行）。"""
     if _rm_forced_recursive(segment):
         return "递归强制删除"
-    if _git_push_forced(segment):
-        return "强推远端"
+    git_reason = _git_reason(segment)
+    if git_reason:
+        return git_reason
     rules = [
         # Windows / PowerShell 递归删除：Remove-Item/ri/del/rd/rmdir 带 -Recurse 或 /s
         (re.compile(r"\b(Remove-Item|ri|del|rd|rmdir)\b[^;&|\n]*"
                     r"(?:-[r]ecurse\b|(?:\s|^)/s\b)", re.I), "递归删除文件"),
-        # git clean 带 -f 才拦；-n 是预演，放行
-        (re.compile(r"\bgit\s+clean\b[^;&|\n]*\s-[a-z]*f", re.I), "强制清理未跟踪文件"),
-        # 整棵工作区的丢弃（路径部分就是 "."）；单文件的 checkout -- path 放行
-        (re.compile(r"\bgit\s+(?:checkout|restore)\b[^;&|\n]*\.\s*$", re.I), "丢弃整个工作区改动"),
-        # 强制删除分支（小写 -d 是安全删除，放行）
-        (re.compile(r"\bgit\s+branch\b[^;&|\n]*\s-D\b"), "强制删除分支"),
-        (re.compile(r"\bgit\s+push\b[^;&|\n]*\s--delete\b", re.I), "删除远端分支"),
-        (re.compile(r"\bgit\s+push\b(?![^;&|\n]*--force-with-lease)[^;&|\n]*\s:[^\s/]*\S", re.I),
-         "删除远端分支"),
         # 丢弃贮藏
         (re.compile(r"\bgit\s+stash\s+(?:drop|clear)\b", re.I), "丢弃贮藏"),
         # find 批量删除
@@ -172,6 +215,24 @@ def _split_quotes(text) -> tuple[str, list[str]]:
     return "".join(outside), quoted
 
 
+# heredoc 引导符：<<[-]TAG、<<-'TAG'、<<"TAG"；正文是到只含 TAG 的行为止的所有行。
+_HEREDOC_TAG_RE = re.compile(r"<<-?\s*[\"']?(\w+)[\"']?")
+
+
+def _heredoc_bodies(text) -> list[tuple[str, str]]:
+    """→ [(引导行的 << 前文本, 正文)]。终止行不计入；没有终止行就查到文本结束。"""
+    bodies = []
+    for match in _HEREDOC_TAG_RE.finditer(text):
+        header = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
+        lines = []
+        for line in text[match.end():].split("\n")[1:]:
+            if line.strip() == match.group(1):
+                break
+            lines.append(line)
+        bodies.append((header, "\n".join(lines)))
+    return bodies
+
+
 def _check_targets(text, depth=3) -> list[tuple[str, bool]]:
     """→ [(待查文本, 是否来自引号)]。引号外没有解释器入口时引号内不查（只是文字）。"""
     outside, quoted = _split_quotes(text)
@@ -204,8 +265,9 @@ def _using_default_rules(protected) -> bool:
 def matched_protection(rel, protected=DEFAULT_PROTECTED):
     """命中的只读规则（无命中返回 None）。
 
-    默认名单按路径结构判断（tests 目录、测试文件命名、根配置、.github/.git/.env）；
-    自定义模式大小写不敏感地做 fnmatch 匹配，不再叠加默认规则；空元组不保护。
+    默认名单按路径结构判断（tests 目录、测试文件命名、根配置、.github/.git、
+    任意深度的 .env*）；自定义模式大小写不敏感地做 fnmatch 匹配，不再叠加默认规则；
+    空元组不保护。
     """
     path = normalize(rel)
     if not path:
@@ -247,6 +309,13 @@ def guard_command(command) -> tuple[str, str]:
         reason = _segment_reason(segment, from_quote)
         if reason:
             return "need_confirm", reason
+    # heredoc 正文是随后会被执行的代码：引导行有执行入口时按引号内代码查；
+    # cat > x.sh <<EOF 这类写文件正文没有执行入口，不查（只是文本）。
+    for header, body in _heredoc_bodies(text):
+        if _INTERPRETER_RE.search(header):
+            reason = _segment_reason(body, from_quote=True)
+            if reason:
+                return "need_confirm", reason
     eval_seen = any(_INTERPRETER_RE.search(segment) for segment, _ in targets)
     if eval_seen and _eval_fetch(text):
         return "need_confirm", "下载即执行"

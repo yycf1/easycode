@@ -258,6 +258,7 @@ class SessionService:
             out_of_policy = policy.diff_boundary(ctx.written)
             self.store.event(session_id, "diff_summary", {
                 "written": list(ctx.written), "denied": list(ctx.denied),
+                "approved": list(ctx.approved),
                 "out_of_policy": out_of_policy, "stop_reason": stop})
             _close_quietly(client)
             self.cancels.pop(session_id, None)

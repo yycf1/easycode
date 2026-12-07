@@ -34,14 +34,40 @@ def _protected(ctx):
     return policy.DEFAULT_PROTECTED if ctx.protected is None else ctx.protected
 
 
+DEFAULT_RULE_LABEL = "默认只读规则（测试/依赖声明/CI/密钥）"
+
+
+def _rule_label(pattern):
+    """给用户与模型看的规则名：默认名单用统称，自定义名单显示命中的模式。"""
+    return DEFAULT_RULE_LABEL if pattern in policy.DEFAULT_PROTECTED else f"自定义只读规则（{pattern}）"
+
+
 def _guard_write(ctx, rel):
-    """写前策略校验：拒写记进 ctx.denied（供 diff_summary 标红）后原样抛回。"""
-    try:
-        policy.check_write(rel, _protected(ctx))
-    except policy.PolicyDenied:
+    """写前策略校验：命中只读名单时，有确认通道先问用户（同意后本轮放行），没有就照旧直接拒写。
+
+    - 未命中名单的路径在这里什么都不做，绝不弹确认；
+    - 用户同意的路径记进 ctx.approved（本轮内再改不再问），拒绝/超时的记进 ctx.denied；
+    - 必须在动文件之前问，拒绝时一个字节都不写。
+    """
+    hit = policy.matched_protection(rel, _protected(ctx))
+    if hit is None:
+        return
+    if rel in ctx.approved:  # 本轮用户已同意过这条路径，不再重复打扰
+        return
+    if ctx.approve is None:  # 没有确认通道：保持原样，拒写并记入 denied（供 diff_summary 标红）
         if rel not in ctx.denied:
             ctx.denied.append(rel)
-        raise
+        policy.check_write(rel, _protected(ctx))  # 命中名单必抛，消息本身就是给模型的自纠说明
+        return
+    if ctx.approve("write", f"{rel}：{_rule_label(hit)}"):
+        if rel not in ctx.approved:
+            ctx.approved.append(rel)
+        return
+    if rel not in ctx.denied:
+        ctx.denied.append(rel)
+    raise policy.PolicyDenied(
+        f"没有获得同意修改 {rel}：它属于只读范围（{_rule_label(hit)}）。"
+        "请改用其它路径，或请用户手工修改；不要原样重试。")
 
 
 def _record_write(ctx, rel):

@@ -1,7 +1,7 @@
-"""本机 shell 选择（local_shell / _shell_argv）与系统提示的一致性。
+"""本机 shell 选择（local_shell / _shell_argv）、系统提示一致性、Docker 状态探测与镜像配置。
 
-不依赖本机是否装了 Git 的用例一律用 monkeypatch 模拟；涉及真实 Git Bash 的执行用例
-在本机没有 bash 时自动跳过。Docker 状态探测与镜像配置的用例见同文件后半部分。
+不依赖本机环境的用例一律用 monkeypatch 模拟（git / docker 子进程都不真跑）；涉及真实
+Git Bash 的执行用例在本机没有 bash 时自动跳过；Docker 相关用例完全不依赖本机引擎。
 """
 import os
 import shutil
@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from easycode import prompt, runners
-from easycode.runners import LocalRunner, local_shell
+from easycode.runners import DockerRunner, ExecutionUnavailable, LocalRunner, default_image, docker_status, local_shell
 
 
 @pytest.fixture(autouse=True)
@@ -209,3 +209,141 @@ def test_shell_hint_docker_and_none_unchanged():
     assert prompt.shell_hint(None) == ""
     if os.name != "nt":
         assert prompt.shell_hint("local") == prompt.SHELL_HINT_LOCAL_POSIX
+
+
+# ---- Docker 状态探测（模拟，不依赖本机引擎）---------------------------------------
+
+def _fake_docker_cli(monkeypatch, *, docker_on_path=True, info_returncode=0, info_stdout="",
+                     inspect_returncode=0, info_raises=None):
+    """模拟 docker CLI：info 与 image inspect 返回给定结果，其余子进程调用直接吞掉。"""
+    monkeypatch.setattr(runners.shutil, "which",
+                        lambda name, *a, **kw: "C:/fake/docker.exe" if name == "docker" and docker_on_path else None)
+
+    def fake_run(argv, *a, **kw):
+        argv = list(argv)
+        if argv[1:2] == ["info"]:
+            if info_raises is not None:
+                raise info_raises
+            return subprocess.CompletedProcess(argv, info_returncode, stdout=info_stdout, stderr="")
+        if argv[1:3] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(argv, inspect_returncode, stdout="", stderr="not found")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")  # 如 finally 里的 docker rm -f
+
+    monkeypatch.setattr(runners.subprocess, "run", fake_run)
+
+
+def test_docker_status_three_states(monkeypatch):
+    """R7：未安装 / 未启动 / 就绪三种情形，state、image_ready、reason 各不相同。"""
+    monkeypatch.delenv("EASYCODE_IMAGE", raising=False)
+
+    _fake_docker_cli(monkeypatch, docker_on_path=False)
+    missing = docker_status()
+    assert missing["state"] == "not_installed"
+    assert missing["server_version"] is None and missing["image_ready"] is None
+    assert missing["image"] == "easycode-python:latest"
+
+    _fake_docker_cli(monkeypatch, info_returncode=1)
+    stopped = docker_status()
+    assert stopped["state"] == "not_running"
+    assert stopped["server_version"] is None and stopped["image_ready"] is None
+
+    _fake_docker_cli(monkeypatch, info_returncode=0, info_stdout="24.0.7\n", inspect_returncode=0)
+    ready = docker_status()
+    assert ready["state"] == "ok"
+    assert ready["server_version"] == "24.0.7" and ready["image_ready"] is True
+
+    # 引擎可用但镜像缺失：state 仍是 ok，image_ready 变 False
+    _fake_docker_cli(monkeypatch, info_returncode=0, info_stdout="24.0.7\n", inspect_returncode=1)
+    no_image = docker_status()
+    assert no_image["state"] == "ok" and no_image["image_ready"] is False
+
+    reasons = {missing["reason"], stopped["reason"], ready["reason"], no_image["reason"]}
+    assert len(reasons) == 4
+    assert missing["reason"] != stopped["reason"] != ready["reason"]
+
+
+def test_docker_status_probe_timeout_is_not_running(monkeypatch):
+    _fake_docker_cli(monkeypatch, info_raises=subprocess.TimeoutExpired(cmd="docker info", timeout=15))
+    status = docker_status()
+    assert status["state"] == "not_running"
+    assert status["server_version"] is None and status["image_ready"] is None
+
+
+def test_docker_runner_gives_actionable_errors(monkeypatch):
+    """三种不可用情形各给一条不同且可操作的 ExecutionUnavailable。"""
+    monkeypatch.delenv("EASYCODE_IMAGE", raising=False)
+    messages = []
+
+    _fake_docker_cli(monkeypatch, docker_on_path=False)
+    with pytest.raises(ExecutionUnavailable) as exc:
+        DockerRunner()
+    messages.append(str(exc.value))
+    assert "未安装" in messages[-1]
+
+    _fake_docker_cli(monkeypatch, info_returncode=1)
+    with pytest.raises(ExecutionUnavailable) as exc:
+        DockerRunner()
+    messages.append(str(exc.value))
+    assert "启动" in messages[-1]
+
+    _fake_docker_cli(monkeypatch, info_returncode=0, info_stdout="24.0.7", inspect_returncode=1)
+    with pytest.raises(ExecutionUnavailable) as exc:
+        DockerRunner()  # R8：引擎可用但镜像缺失
+    messages.append(str(exc.value))
+    assert "easycode-python:latest" in messages[-1]
+    assert "docker build -f Dockerfile.runner" in messages[-1]
+    # require_image=False 只查引擎，镜像缺失不抛
+    assert DockerRunner(require_image=False) is not None
+
+    assert len(set(messages)) == 3
+
+
+def test_make_runner_backward_compatible(monkeypatch):
+    """make_runner(name, allow_local=False) 签名不变；"docker" 走带镜像检查的路径。"""
+    _fake_docker_cli(monkeypatch, docker_on_path=False)
+    with pytest.raises(ExecutionUnavailable):
+        runners.make_runner("docker")
+    with pytest.raises(ExecutionUnavailable):
+        runners.make_runner("local")  # 未 allow_local 仍拒绝
+    assert runners.make_runner("local", allow_local=True).name == "local"
+
+
+# ---- 镜像可配置 -------------------------------------------------------------------
+
+def test_default_image_env_and_fallback(monkeypatch):
+    monkeypatch.delenv("EASYCODE_IMAGE", raising=False)
+    assert default_image() == "easycode-python:latest"
+    monkeypatch.setenv("EASYCODE_IMAGE", "   ")  # 空白视为未设
+    assert default_image() == "easycode-python:latest"
+    monkeypatch.setenv("EASYCODE_IMAGE", "  my-image:1 ")
+    assert default_image() == "my-image:1"
+
+
+def test_run_command_image_resolution(tmp_path, monkeypatch):
+    """R9：image=None 在调用时按 EASYCODE_IMAGE 解析；显式 image 优先；加固参数与 shell 标记齐全。"""
+    monkeypatch.setenv("EASYCODE_IMAGE", "my-image:1")
+    captured = {}
+
+    def fake_process(argv, *, cwd, timeout, env=None, cancel=None):
+        captured["argv"] = argv
+        return {"exit_code": 0, "timed_out": False, "cancelled": False, "output_limited": False,
+                "stdout": "hi", "stderr": "", "seconds": 0.01, "command": list(argv)}
+
+    monkeypatch.setattr(runners, "process", fake_process)
+    runner = DockerRunner(check=False)
+
+    result = runner.run_command(tmp_path, "echo hi", 5)
+    argv = captured["argv"]
+    assert argv[-4] == "my-image:1"
+    assert argv[-3:] == ["sh", "-c", "echo hi"]
+    assert result["isolation"] == "docker" and result["shell"] == "sh"
+    # 加固参数原样保留
+    assert argv[argv.index("--pull") + 1] == "never"
+    assert argv[argv.index("--network") + 1] == "none"
+    assert "--read-only" in argv and "--cap-drop" in argv and "--security-opt" in argv
+    assert argv[argv.index("--cpus") + 1] == "1" and argv[argv.index("--memory") + 1] == "512m"
+    assert argv[argv.index("--pids-limit") + 1] == "64"
+    assert argv[argv.index("--tmpfs") + 1].startswith("/tmp:rw,noexec,nosuid")
+
+    runner.run_command(tmp_path, "echo hi", 5, image="explicit:2")
+    assert captured["argv"][-4] == "explicit:2"

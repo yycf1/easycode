@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from easycode.runners import DockerRunner, ExecutionUnavailable, LocalRunner, process
+from easycode.runners import DockerRunner, ExecutionUnavailable, LocalRunner, default_image, process
 
 
 def test_local_execution_requires_opt_in():
@@ -87,9 +87,9 @@ def _docker_ready():
                                capture_output=True, timeout=20)
         if probe.returncode != 0:
             return False
-        # 容器用例依赖 easycode-python:latest（运行参数是 --pull never，不会现拉镜像）；
+        # 容器用例依赖默认镜像（运行参数是 --pull never，不会现拉镜像）；
         # 引擎可用但镜像没构建（如 CI 的普通 tests 作业）时同样跳过。
-        image = subprocess.run([DOCKER_BIN, "image", "inspect", "easycode-python:latest"],
+        image = subprocess.run([DOCKER_BIN, "image", "inspect", default_image()],
                                capture_output=True, timeout=20)
         return image.returncode == 0
     except (OSError, subprocess.TimeoutExpired):

@@ -6,7 +6,9 @@
 的建议是"不放心就进容器"，EasyCode 直接把容器做成了默认项。
 可信目录可切本机直跑（LocalRunner，必须显式 allow_local）。Windows 上本机直跑优先用
 Git for Windows 自带的 Git Bash（POSIX 语法，模型按习惯写的命令能直接跑通），找不到
-才退回 cmd /c；环境变量 EASYCODE_SHELL 可显式指定。
+才退回 cmd /c；环境变量 EASYCODE_SHELL 可显式指定，EASYCODE_IMAGE 可换容器镜像。
+Docker 后端初始化时先探测引擎与镜像状态（docker_status），三种不可用情形（未安装 /
+未启动 / 镜像没构建）各给一条可操作的报错。
 """
 from __future__ import annotations
 
@@ -17,7 +19,9 @@ import tempfile
 import time
 import uuid
 
+DEFAULT_IMAGE = "easycode-python:latest"
 LOCAL_SHELL_ENV = "EASYCODE_SHELL"
+IMAGE_ENV = "EASYCODE_IMAGE"
 
 # local_shell() 的进程内缓存；键含 EASYCODE_SHELL 的值，改了环境变量结果跟着变。
 _LOCAL_SHELL_CACHE: dict[str, str | None] = {}
@@ -25,6 +29,50 @@ _LOCAL_SHELL_CACHE: dict[str, str | None] = {}
 
 class ExecutionUnavailable(RuntimeError):
     pass
+
+
+def default_image():
+    """容器默认镜像：环境变量 EASYCODE_IMAGE（去空白）优先，未设或为空回 easycode-python:latest。"""
+    configured = (os.environ.get(IMAGE_ENV) or "").strip()
+    return configured or DEFAULT_IMAGE
+
+
+def docker_status():
+    """探测 Docker 引擎与默认镜像状态；所有探测子进程都带超时。
+
+    返回 dict：state（"ok" / "not_running" / "not_installed"）、server_version
+    （引擎可用时为字符串，否则 None）、image（当前默认镜像名）、image_ready
+    （引擎可用时为 bool，否则 None）、reason（给人看的中文说明）。
+    """
+    image = default_image()
+    if not shutil.which("docker"):
+        return {"state": "not_installed", "server_version": None, "image": image, "image_ready": None,
+                "reason": "未安装 Docker：PATH 里找不到 docker 可执行文件；请先安装 Docker Desktop，"
+                          "或为可信目录显式选择本机执行（allow_local）。"}
+    try:
+        ping = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
+                              capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"state": "not_running", "server_version": None, "image": image, "image_ready": None,
+                "reason": "Docker 已安装但引擎没有响应（docker info 超时或失败）；"
+                          "请先启动 Docker Desktop，等它就绪后再试。"}
+    if ping.returncode != 0:
+        return {"state": "not_running", "server_version": None, "image": image, "image_ready": None,
+                "reason": "Docker 已安装但引擎未启动（docker info 返回失败）；请先启动 Docker Desktop 再重试。"}
+    version = (ping.stdout or "").strip()
+    try:
+        inspect = subprocess.run(["docker", "image", "inspect", image],
+                                 capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        inspect = None
+    image_ready = bool(inspect is not None and inspect.returncode == 0)
+    if image_ready:
+        reason = f"Docker 引擎可用（server {version}），镜像 {image} 已就绪，可以直接选 Docker 后端。"
+    else:
+        reason = (f"Docker 引擎可用，但默认镜像 {image} 还没构建；请在 EasyCode 仓库根目录执行 "
+                  f"docker build -f Dockerfile.runner -t {image} . 构建后再选 Docker 后端。")
+    return {"state": "ok", "server_version": version, "image": image,
+            "image_ready": image_ready, "reason": reason}
 
 
 def process(argv, *, cwd, timeout, env=None, cancel=None):
@@ -164,13 +212,20 @@ class LocalRunner:
 class DockerRunner:
     name = "docker"
 
-    def __init__(self, *, check=True):
+    def __init__(self, *, check=True, require_image=True):
         if check:
-            if not shutil.which("docker"):
-                raise ExecutionUnavailable("未安装 Docker；请安装并启动 Docker，或为可信目录明确选择本地执行。")
-            ping = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, timeout=15)
-            if ping.returncode:
-                raise ExecutionUnavailable("Docker 服务不可用，请先启动 Docker Desktop。")
+            status = docker_status()
+            if status["state"] == "not_installed":
+                raise ExecutionUnavailable(status["reason"])
+            if status["state"] == "not_running":
+                raise ExecutionUnavailable(status["reason"])
+            if require_image and not status["image_ready"]:
+                image = status["image"]
+                raise ExecutionUnavailable(
+                    f"默认镜像 {image} 还没构建：请在 EasyCode 仓库根目录执行"
+                    f" docker build -f Dockerfile.runner -t {image} ."
+                    "（Dockerfile.runner 与 README 同级），构建完成后再选 Docker 后端；"
+                    "或为可信目录显式选择本机执行（allow_local）。")
 
     @staticmethod
     def command_run(workspace, command, image, name):
@@ -196,13 +251,16 @@ class DockerRunner:
                 "--workdir", "/workspace", "--env", "PYTHONDONTWRITEBYTECODE=1",
                 image, "sh", "-c", command]
 
-    def run_command(self, workspace, command, timeout, *, cancel=None, image="easycode-python:latest"):
+    def run_command(self, workspace, command, timeout, *, cancel=None, image=None):
         """One arbitrary shell command in a disposable hardened container."""
+        if image is None:
+            image = default_image()  # 调用时解析：EASYCODE_IMAGE 改了立即生效
         name = "easycode-cmd-" + uuid.uuid4().hex[:14]
         try:
             result = process(self.command_run(workspace, command, image, name),
                              cwd=workspace, timeout=timeout, cancel=cancel)
             result["isolation"] = "docker"
+            result["shell"] = "sh"
             return result
         finally:
             # The timeout path kills the docker client; rm -f also terminates the in-container command.

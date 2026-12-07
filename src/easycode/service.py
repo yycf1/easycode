@@ -138,8 +138,9 @@ class SessionService:
             raise ValueError("未配置模型：请在 .env 设置 EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY。")
         workspace = Path(session["workspace"])
         memories = self._recall(session_id, workspace, f"{session.get('task') or ''}\n{text}")
-        messages = self._rebuild_messages(session, memories)
-        messages.append({"role": "user", "content": text})
+        # 本轮指令在重建时还没写入事件流，从 extra_user 传入补在末尾（相邻 user 会
+        # 合并），随后才记 user_message 事件——下一轮重建不会重复。
+        messages = self._rebuild_messages(session, memories, extra_user=text)
         self.store.event(session_id, "user_message", {"text": text})
         cancel = threading.Event()
         self.cancels[session_id] = cancel
@@ -163,14 +164,24 @@ class SessionService:
                               "titles": [e.title for e in entries]})
         return entries
 
-    def _rebuild_messages(self, session, memories=None):
+    def _rebuild_messages(self, session, memories=None, extra_user=None):
         """从事件流重建协议消息；被取消/中断会话里未配对的 tool_calls 补占位结果，
-        保证续跑轮的消息序列对兼容端合法。"""
+        保证续跑轮的消息序列对兼容端合法。
+
+        - 事件流读全（events_all），长会话重建不丢历史；
+        - user_message 事件（continue 每轮记的新指令）按发生位置还原，否则续跑
+          第 3 轮起模型看不到之前轮次的用户指令；首轮任务来自 session["task"]
+          （start() 不记 user_message 事件），不会重复；
+        - 连续两条 user 消息合并成一条（空行连接）——某一轮没产生助手回复就续跑
+          时，任务/旧指令/新指令会相邻，兼容端不一定接受连续同角色消息；
+        - extra_user 是本轮还没写入事件流的新指令，重建后补在末尾，不参与重放、
+          不会重复。
+        """
         messages = [{"role": "system", "content": system_prompt(Path(session["workspace"]),
                                                                session.get("backend"), memories)},
                     {"role": "user", "content": session.get("task") or session.get("title") or ""}]
         pending_ids: list[str] = []
-        for event in self.store.events(session["id"]):
+        for event in self.store.events_all(session["id"]):
             kind, data = event["kind"], event["data"]
             if kind == "assistant_message":
                 calls = data.get("tool_calls") or []
@@ -188,10 +199,24 @@ class SessionService:
                                  "content": data.get("output", "")})
             elif kind == "steer_applied":
                 messages.append({"role": "user", "content": data.get("text", "")})
-        for call_id in pending_ids:  # 中断时工具未执行：占位结果保持协议完整
-            messages.append({"role": "tool", "tool_call_id": call_id,
-                             "content": "（会话在此被中断，该工具调用未执行。）"})
-        return messages
+            elif kind == "user_message":
+                messages.append({"role": "user", "content": data.get("text", "")})
+        merged: list[dict] = []
+        for message in messages:
+            if message["role"] == "user" and merged and merged[-1]["role"] == "user":
+                merged[-1] = {"role": "user",
+                              "content": f"{merged[-1]['content']}\n\n{message['content']}"}
+            else:
+                merged.append(message)
+        for call_id in pending_ids:  # 中断时工具未执行：占位结果紧跟发起调用的消息，保持协议完整
+            merged.append({"role": "tool", "tool_call_id": call_id,
+                           "content": "（会话在此被中断，该工具调用未执行。）"})
+        if extra_user is not None:
+            if merged and merged[-1]["role"] == "user":
+                merged[-1] = {"role": "user", "content": f"{merged[-1]['content']}\n\n{extra_user}"}
+            else:
+                merged.append({"role": "user", "content": extra_user})
+        return merged
 
     def _execute(self, session_id, workspace, messages, registry, runner, cancel, backend,
                  max_steps, max_cost, max_seconds, command_timeout):
@@ -247,7 +272,7 @@ class SessionService:
         session = self.store.get(session_id)
         if session is None:
             return
-        events = self.store.events(session_id)
+        events = self.store.events_all(session_id)
         if not memory.worth_distilling(events):
             return
         client = None

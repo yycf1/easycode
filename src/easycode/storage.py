@@ -85,6 +85,24 @@ class Store:
         return [{"id": r["id"], "kind": r["kind"], "created": r["created"],
                  "data": json.loads(r["data"])} for r in rows]
 
+    def events_all(self, session_id):
+        """读全会话事件：内部按游标翻页拼接，不受单页 500 条限制。
+
+        events() 保持单页语义（SSE 轮询与前端增量加载都依赖它）；导出、续跑重建、
+        记忆提炼这类"必须看全"的场景走这里。游标每页严格递增，必然终止。
+        """
+        all_events: list[dict] = []
+        after = 0
+        while True:
+            batch = self.events(session_id, after=after)
+            if not batch:
+                break
+            all_events.extend(batch)
+            after = batch[-1]["id"]
+            if len(batch) < 500:
+                break
+        return all_events
+
     def queue_instruction(self, session_id, text):
         """Steering: append a user instruction to the running session's queue; returns queue depth."""
         with self.lock, self.connect() as db:

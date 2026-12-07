@@ -641,9 +641,11 @@ function showWelcome() {
 }
 
 /* ---------- 新会话对话框 ---------- */
+const FILE_TOOLS_KEY = 'easycode-file-tools';  // 记住上次要不要带上文件清单和搜索工具
 function openDialog(prefill) {
   $('new-error').textContent = '';
   $('new-task').value = prefill || '';
+  $('new-file-tools').checked = localStorage.getItem(FILE_TOOLS_KEY) === '1';
   $('docker-warn').classList.toggle('hidden', !!(state.config && state.config.docker_installed));
   $('new-browse').classList.toggle('hidden', !(state.config && state.config.directory_picker));
   $('new-dialog').showModal();
@@ -660,7 +662,7 @@ async function createSession() {
   const payload = {
     cwd: $('new-cwd').value.trim(), task: $('new-task').value.trim(),
     backend: $('new-backend').value,
-    tools: $('new-tools').value.split(',').map((s) => s.trim()).filter(Boolean),
+    tools: newSessionTools($('new-tools').value, $('new-file-tools').checked),
     ...(advanced ? {
       max_steps: Math.max(1, Number($('new-max-steps').value) || 200),
       max_cost: Number($('new-max-cost').value) > 0 ? Number($('new-max-cost').value) : null,
@@ -816,6 +818,9 @@ $('new-session').onclick = () => openDialog('');
 $('new-cancel').onclick = () => $('new-dialog').close();
 $('new-create').onclick = createSession;
 $('new-browse').onclick = browseDirectory;
+$('new-file-tools').onchange = function () {
+  localStorage.setItem(FILE_TOOLS_KEY, this.checked ? '1' : '0');  // 下次开对话框还记得
+};
 $('cancel-btn').onclick = async () => {
   if (!state.selected) return;
   try { await api(`/api/sessions/${state.selected}/cancel`, { method: 'POST', body: '{}' }); }

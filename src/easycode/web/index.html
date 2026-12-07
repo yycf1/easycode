@@ -5,7 +5,7 @@
   <meta name="color-scheme" content="light dark">
   <title>EasyCode</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23285e4b'/><text x='12' y='46' font-family='Georgia,serif' font-size='40' fill='%23e8f2e8'>E</text><path d='M38 26L50 14M50 14h-10M50 14v10' stroke='%23a8c98f' stroke-width='4' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
-  <link rel="stylesheet" href="/static/style.css?v=11">
+  <link rel="stylesheet" href="/static/style.css?v=12">
   <script>
     /* 主题引导：先于渲染设置 data-theme，避免暗色用户闪白 */
     (function () {
@@ -79,6 +79,9 @@
     <div><label>工具集</label>
       <input id="new-tools" class="text-input" placeholder="默认 read,bash,edit,write"></div>
   </div>
+  <label class="dialog-opt" title="勾上后它还能自己列目录、按内容找代码；默认不带">
+    <input id="new-file-tools" type="checkbox"> 带上文件清单和搜索工具
+  </label>
   <details class="advanced" id="new-advanced">
     <summary>高级设置（用量上限，默认宽松）</summary>
     <div class="dialog-grid four">
@@ -136,7 +139,7 @@
   </div>
 </dialog>
 <div id="toasts" class="toasts"></div>
-<script src="/static/render.js?v=11"></script>
-<script src="/static/app.js?v=13"></script>
+<script src="/static/render.js?v=12"></script>
+<script src="/static/app.js?v=14"></script>
 </body>
 </html>

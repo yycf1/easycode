@@ -424,6 +424,9 @@ a.ghost { display: inline-block; }
 #new-task { width: 100%; resize: vertical; min-height: 84px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); color: var(--ink); font: inherit; }
 .dialog-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 6px; }
 .dialog-grid.four { grid-template-columns: repeat(4, 1fr); }
+/* 对话框里的单行开关（新会话：带上文件清单和搜索工具） */
+.dialog-opt { display: flex; align-items: center; gap: 8px; margin: 12px 0 0; font-size: 13px; color: var(--ink); cursor: pointer; }
+.dialog-opt input { width: 15px; height: 15px; accent-color: var(--green); flex: none; }
 .advanced { margin-top: 12px; border: 1px dashed var(--line); border-radius: 8px; padding: 8px 12px; }
 .advanced summary { font-size: 12px; color: var(--muted); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; align-items: center; }

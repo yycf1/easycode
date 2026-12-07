@@ -12,11 +12,15 @@ import time
 
 
 def agent_loop(*, messages, client, tools, ctx, on_event=lambda kind, data: None,
-               cancel=None, steer_source=None, max_steps=200, max_cost=None, max_seconds=None):
+               cancel=None, steer_source=None, max_steps=200, max_cost=None, max_seconds=None,
+               compactor=None):
     """就地追加 messages；返回 {"stop_reason": ..., "error"?: ...}。
 
     stop_reason: completed（模型不再调用工具）/ cancelled / max_steps / max_cost /
     max_seconds / provider_error。
+
+    compactor(message_list) -> (新列表, 统计)：每次模型调用前跑一次分层压缩（P1）。
+    传 None 就完全不压缩——不配置就没有隐藏动作，与 pi 的显式原则一致。
     """
     started = time.monotonic()
     steps = 0
@@ -42,6 +46,15 @@ def agent_loop(*, messages, client, tools, ctx, on_event=lambda kind, data: None
             if pending:
                 on_event("steer_applied", {"text": pending})
                 messages.append({"role": "user", "content": pending})
+        # 分层压缩就在这一次调用之前做：折叠只按整步进行，坏协议会退回原文。
+        if compactor is not None:
+            compacted, stats = compactor(messages)
+            messages[:] = compacted
+            on_event("context_stats", {"round": steps + 1, "chars": stats.get("chars_after", 0),
+                                       "tokens_est": stats.get("tokens_after", 0),
+                                       "seq": steps + 1})
+            if stats.get("levels"):
+                on_event("context_compact", stats)
         try:
             message = client.query(messages, tools=tools.schemas(), cancel=cancel)
         except Exception as error:  # ProviderError 或任何传输异常：如实终态，不伪造完成

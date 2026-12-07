@@ -76,3 +76,17 @@ def test_docker_run_command_roundtrip_and_timeout(tmp_path, monkeypatch):
     assert (tmp_path / "from-container").is_file()
     timed_out = runner.run_command(tmp_path, "sleep 30", 3)
     assert timed_out["timed_out"] and timed_out["seconds"] < 20
+
+
+@pytest.mark.skipif(not _docker_ready(), reason="Docker engine not running")
+def test_docker_cancel_leaves_no_container_behind(tmp_path, monkeypatch):
+    """取消/超时必须连容器一起收掉：残留容器会一直占着资源与端口。"""
+    monkeypatch.setenv("PATH", os.path.dirname(DOCKER_BIN) + os.pathsep + os.environ["PATH"])
+    runner = DockerRunner(check=False)
+    cancel = threading.Event()
+    threading.Timer(1.0, cancel.set).start()
+    result = runner.run_command(tmp_path, "sleep 30", 60, cancel=cancel)
+    assert result["cancelled"] and result["seconds"] < 20
+    listing = subprocess.run([DOCKER_BIN, "ps", "-a", "--filter", "name=easycode-cmd-",
+                              "--format", "{{.Names}}"], capture_output=True, text=True, timeout=30)
+    assert "easycode-cmd-" not in listing.stdout

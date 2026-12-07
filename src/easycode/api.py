@@ -44,6 +44,12 @@ class ContinueBody(SteerBody):
     pass
 
 
+class ApproveBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=64)
+    approved: bool
+
+
 class ModelBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str = Field(min_length=1, max_length=120)
@@ -167,6 +173,16 @@ def create_app(settings=None):
         except ValueError as error:
             raise HTTPException(400, str(error))
         return {"queued": True, "depth": depth}
+
+    @app.post("/api/sessions/{session_id}/approve")
+    def session_approve(session_id: str, body: ApproveBody):
+        """危险命令的人工确认：批准或拒绝那一次 approval_request。"""
+        if service.store.get(session_id) is None:
+            raise HTTPException(404, "会话不存在。")
+        try:
+            return service.approve(session_id, body.request_id, body.approved)
+        except ValueError as error:
+            raise HTTPException(400, str(error))
 
     @app.post("/api/sessions/{session_id}/continue")
     def session_continue(session_id: str, body: ContinueBody):

@@ -39,6 +39,7 @@ class FakeClient:
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("EASYCODE_DATA_DIR", str(tmp_path / "easycode-data"))
+    monkeypatch.setenv("EASYCODE_MEMORY", "0")  # 提炼会额外发一次模型调用，生命周期用例里关掉
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "a.txt").write_text("hello\n", encoding="utf-8")

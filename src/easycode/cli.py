@@ -17,7 +17,22 @@ from easycode.tools import ToolContext
 from easycode.tools.builtins import build_registry
 from easycode.runners import make_runner
 
+import easycode.context as context
+import easycode.memory as memory
+
 SESSION_STATUS = {"completed": "completed", "provider_error": "error"}
+
+
+def terminal_approver(kind, detail):
+    """CLI 的确认通道：有终端就问一句，没终端就按拒绝（危险命令绝不静默执行）。"""
+    if not sys.stdin.isatty():
+        print(f"\n[policy] 无交互终端，危险命令已拒绝：{str(detail)[:200]}", file=sys.stderr)
+        return False
+    print(f"\n[policy] 需要确认（{kind}）：\n{detail}\n允许执行？[y/N] ", end="", flush=True)
+    try:
+        return input().strip().lower() in {"y", "yes"}
+    except EOFError:
+        return False
 
 
 def render_console(kind, data):
@@ -35,6 +50,9 @@ def render_console(kind, data):
             print("  [工具反馈错误，等待模型自纠]")
     elif kind == "steer_applied":
         print(f"\n[steer] 注入用户插话：{data['text'][:160]}")
+    elif kind == "context_compact":
+        print(f"\n[context] 已压缩 {data.get('freed_chars', 0)} 字符"
+              f"（{'/'.join(data.get('levels') or [])}，折叠 {data.get('folded_steps', 0)} 步）")
     elif kind == "error":
         print(f"\n[error] {data['message']}", file=sys.stderr)
     elif kind == "done":
@@ -57,7 +75,7 @@ def cmd_run(args):
     except Exception as error:
         raise SystemExit(str(error))
     ctx = ToolContext(workspace=workspace, runner=runner, cancel=threading.Event(),
-                      command_timeout=args.command_timeout)
+                      command_timeout=args.command_timeout, approve=terminal_approver)
     store = SessionStore(settings.data_dir / "sessions.sqlite3")
     session_id = uuid.uuid4().hex[:16]
     store.create(session_id, {"title": args.task[:80], "workspace": str(workspace),
@@ -71,7 +89,9 @@ def cmd_run(args):
     if not settings.model_ready:
         raise SystemExit("未配置模型：请在 .env 设置 EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY。")
     client = ChatCompletionsClient(model=settings.model, base_url=settings.base_url, api_key=settings.api_key)
-    messages = [{"role": "system", "content": system_prompt(workspace, args.backend)},
+    memories = memory.MemoryStore(settings.data_dir / "memory").recall(workspace, args.task) \
+        if settings.memory_enabled else []
+    messages = [{"role": "system", "content": system_prompt(workspace, args.backend, memories)},
                 {"role": "user", "content": args.task}]
     result = None
     try:
@@ -79,7 +99,8 @@ def cmd_run(args):
                             on_event=on_event, cancel=ctx.cancel,
                             steer_source=lambda: store.take_queued(session_id),
                             max_steps=args.max_steps, max_cost=args.max_cost,
-                            max_seconds=args.max_seconds)
+                            max_seconds=args.max_seconds,
+                            compactor=lambda items: context.compact(items, budget=settings.context_budget))
     finally:
         stop = result["stop_reason"] if result else "error"
         store.update(session_id, status=SESSION_STATUS.get(stop, stop),

@@ -3,6 +3,14 @@
 与 pi 的会话模型对齐：工作区就是用户给出的真实目录（无快照副本），模型在
 其中直接读写；bash 默认进一次性加固容器。会话行是无 schema JSON，事件流
 即完整执行记录（SSE 断线续传依赖事件游标）。
+
+三条能力的编排点都在这一个文件里，别的层只提供纯函数：
+
+- P1 分层压缩：每次模型调用前跑 `context.compact`，压缩统计进事件流
+  （UI 可显示角标，`scripts/token_curve.py` 直接读它出曲线）；
+- P2 记忆沉淀：开跑前按任务召回并注入系统提示，终态后丢到独立线程池提炼入库；
+- P3 权限确认：危险命令阻塞等 `/approve`，超时按拒绝处理，状态机多一个
+  `waiting_approval`（阻塞的是工作线程，不是事件循环）。
 """
 from __future__ import annotations
 
@@ -11,6 +19,9 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import easycode.context as context
+import easycode.memory as memory
+import easycode.policy as policy
 from easycode.core.loop import agent_loop
 from easycode.prompt import system_prompt
 from easycode.providers.openai_compat import ChatCompletionsClient
@@ -19,8 +30,26 @@ from easycode.tools import ToolContext
 from easycode.tools.builtins import build_registry
 from easycode.runners import make_runner
 
-ACTIVE_STATUS = {"queued", "running"}
+ACTIVE_STATUS = {"queued", "running", "waiting_approval"}
 TERMINAL_STATUS = {"completed", "error", "cancelled", "max_steps", "max_cost", "max_seconds", "interrupted"}
+APPROVAL_TIMEOUT = 60   # 秒；超时按拒绝处理，好过让工作线程无限期占着
+
+
+class _Pending:
+    """一次等待中的确认。工作线程等 Event，HTTP 线程 set 它，其余什么都不做。"""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.approved = False
+
+
+def _close_quietly(client):
+    closer = getattr(client, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
 
 
 class SessionService:
@@ -28,11 +57,19 @@ class SessionService:
         self.settings = settings
         self.store = SessionStore(settings.data_dir / "sessions.sqlite3")
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="easycode")
+        # 提炼单独一个池：它慢、可失败、绝不该排队挡住真正的会话
+        self.memory_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="easycode-memory")
+        self.memory = memory.MemoryStore(settings.data_dir / "memory")
         self.cancels: dict[str, threading.Event] = {}
+        self.approvals: dict[str, _Pending] = {}
+        self.approval_sessions: dict[str, str] = {}
+        self.approval_timeout = APPROVAL_TIMEOUT
+        self.context_budget = settings.context_budget
         self.store.store.recover_interrupted()  # 服务重启后，运行中会话如实标记为中断
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.memory_pool.shutdown(wait=False, cancel_futures=True)
 
     def start(self, *, cwd, task, backend="docker", tools=None,
               max_steps=200, max_cost=None, max_seconds=1800, command_timeout=60):
@@ -60,7 +97,10 @@ class SessionService:
                        "max_seconds": max_seconds, "command_timeout": command_timeout},
             "tokens": {"prompt": 0, "completion": 0}, "cached_tokens": 0,
             "cost": None, "calls": 0})
-        self.pool.submit(self._run, session_id, workspace, task, registry, runner, cancel,
+        memories = self._recall(session_id, workspace, task)
+        messages = [{"role": "system", "content": system_prompt(workspace, backend, memories)},
+                    {"role": "user", "content": task}]
+        self.pool.submit(self._execute, session_id, workspace, messages, registry, runner, cancel,
                          backend, max_steps, max_cost, max_seconds, command_timeout)
         return self.store.get(session_id)
 
@@ -83,24 +123,38 @@ class SessionService:
             raise ValueError(f"执行后端不可用：{error}")
         if not self.settings.model_ready:
             raise ValueError("未配置模型：请在 .env 设置 EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY。")
-        messages = self._rebuild_messages(session)
+        workspace = Path(session["workspace"])
+        memories = self._recall(session_id, workspace, f"{session.get('task') or ''}\n{text}")
+        messages = self._rebuild_messages(session, memories)
         messages.append({"role": "user", "content": text})
         self.store.event(session_id, "user_message", {"text": text})
         cancel = threading.Event()
         self.cancels[session_id] = cancel
         self.store.update(session_id, status="queued", round=session.get("round", 1) + 1)
-        self.pool.submit(self._execute, session_id, Path(session["workspace"]), messages,
+        self.pool.submit(self._execute, session_id, workspace, messages,
                          registry, runner, cancel, session.get("backend", "docker"),
                          limits.get("max_steps", 200),
                          limits.get("max_cost"), limits.get("max_seconds", 1800),
                          limits.get("command_timeout", 60))
         return self.store.get(session_id)
 
-    def _rebuild_messages(self, session):
+    def _recall(self, session_id, workspace, task):
+        """召回记一条事件：命中条数与总字数，方便判断记忆到底有没有起作用。"""
+        try:
+            entries = self.memory.recall(workspace, task)
+        except Exception:
+            return []
+        if entries:
+            self.store.event(session_id, "memory_recalled",
+                             {"entries": len(entries), "chars": sum(len(e.prompt_line()) for e in entries),
+                              "titles": [e.title for e in entries]})
+        return entries
+
+    def _rebuild_messages(self, session, memories=None):
         """从事件流重建协议消息；被取消/中断会话里未配对的 tool_calls 补占位结果，
         保证续跑轮的消息序列对兼容端合法。"""
         messages = [{"role": "system", "content": system_prompt(Path(session["workspace"]),
-                                                               session.get("backend"))},
+                                                               session.get("backend"), memories)},
                     {"role": "user", "content": session.get("task") or session.get("title") or ""}]
         pending_ids: list[str] = []
         for event in self.store.events(session["id"]):
@@ -126,18 +180,12 @@ class SessionService:
                              "content": "（会话在此被中断，该工具调用未执行。）"})
         return messages
 
-    def _run(self, session_id, workspace, task, registry, runner, cancel, backend,
-             max_steps, max_cost, max_seconds, command_timeout):
-        messages = [{"role": "system", "content": system_prompt(workspace, backend)},
-                    {"role": "user", "content": task}]
-        self._execute(session_id, workspace, messages, registry, runner, cancel, backend,
-                      max_steps, max_cost, max_seconds, command_timeout)
-
     def _execute(self, session_id, workspace, messages, registry, runner, cancel, backend,
                  max_steps, max_cost, max_seconds, command_timeout):
         self.store.update(session_id, status="running")
         ctx = ToolContext(workspace=workspace, runner=runner, cancel=cancel,
-                          command_timeout=command_timeout)
+                          command_timeout=command_timeout,
+                          approve=lambda kind, detail: self._ask(session_id, kind, detail))
 
         def on_delta(text, seq):
             # 流式正文增量；None 表示重试需清空重画。
@@ -154,7 +202,8 @@ class SessionService:
             result = agent_loop(messages=messages, client=client, tools=registry, ctx=ctx,
                                 on_event=on_event, cancel=cancel,
                                 steer_source=lambda: self.store.take_queued(session_id),
-                                max_steps=max_steps, max_cost=max_cost, max_seconds=max_seconds)
+                                max_steps=max_steps, max_cost=max_cost, max_seconds=max_seconds,
+                                compactor=lambda items: context.compact(items, budget=self.context_budget))
         except Exception as error:  # 编排层兜底；循环内部已捕获 provider 异常
             self.store.event(session_id, "error", {"message": str(error)})
             result = {"stop_reason": "provider_error", "error": str(error)}
@@ -164,9 +213,80 @@ class SessionService:
             self.store.update(session_id, status=status, tokens=dict(client.tokens),
                               cached_tokens=client.cached_tokens, cost=client.cost_estimate,
                               calls=client.calls)
-            client.close()
+            out_of_policy = policy.diff_boundary(ctx.written)
+            self.store.event(session_id, "diff_summary", {
+                "written": list(ctx.written), "denied": list(ctx.denied),
+                "out_of_policy": out_of_policy, "stop_reason": stop})
+            _close_quietly(client)
             self.cancels.pop(session_id, None)
+            if status == "completed":
+                self.memory_pool.submit(self._distill, session_id)
 
+    # ---- P2：终态提炼 ------------------------------------------------------------
+    def _distill(self, session_id):
+        """会话完成后提炼经验入库；任何失败都只记一条事件，不改会话终态。"""
+        if not self.settings.memory_enabled or not self.settings.model_ready:
+            return
+        session = self.store.get(session_id)
+        if session is None:
+            return
+        events = self.store.events(session_id)
+        if not memory.worth_distilling(events):
+            return
+        client = None
+        try:
+            client = ChatCompletionsClient(model=self.settings.model, base_url=self.settings.base_url,
+                                           api_key=self.settings.api_key)
+            entries = memory.extract(client, events, session.get("task") or session.get("title") or "",
+                                     session_id=session_id)
+            if not entries:
+                return
+            result = self.memory.append(Path(session["workspace"]), entries, session_id=session_id)
+            self.store.event(session_id, "memory_extracted",
+                             {**result, "titles": [entry.title for entry in entries]})
+        except Exception as error:
+            self.store.event(session_id, "memory_extract_failed", {"message": str(error)[:200]})
+        finally:
+            _close_quietly(client)
+
+    # ---- P3：人工确认 ------------------------------------------------------------
+    def _ask(self, session_id, kind, detail):
+        """阻塞等用户点头；超时视为拒绝（agent 得到明确的"没同意"，会换做法）。"""
+        request_id = uuid.uuid4().hex[:12]
+        pending = _Pending()
+        self.approvals[request_id] = pending
+        self.approval_sessions[request_id] = session_id
+        self.store.event(session_id, "approval_request", {
+            "request_id": request_id, "kind": kind, "detail": str(detail)[:2000],
+            "timeout": self.approval_timeout})
+        try:
+            self.store.update(session_id, status="waiting_approval")
+        except KeyError:
+            pass
+        answered = pending.event.wait(self.approval_timeout)
+        approved = bool(answered and pending.approved)
+        self.approvals.pop(request_id, None)
+        self.approval_sessions.pop(request_id, None)
+        try:
+            self.store.update(session_id, status="running")
+        except KeyError:
+            pass
+        self.store.event(session_id, "approval_result", {
+            "request_id": request_id, "approved": approved,
+            "reason": "approved" if approved else ("denied" if answered else "timeout")})
+        return approved
+
+    def approve(self, session_id, request_id, approved):
+        pending = self.approvals.get(request_id)
+        if pending is None:
+            raise ValueError("没有等待确认的操作（可能已超时或已被处理）。")
+        if self.approval_sessions.get(request_id) != session_id:
+            raise ValueError("该确认请求不属于这个会话。")
+        pending.approved = bool(approved)
+        pending.event.set()
+        return {"approved": pending.approved, "request_id": request_id}
+
+    # ---- steering / 取消 ---------------------------------------------------------
     def steer(self, session_id, text):
         session = self.store.get(session_id)
         if session is None:
@@ -182,3 +302,7 @@ class SessionService:
         if event is not None:
             event.set()
         self.store.clear_queued(session_id)  # 取消即停止，排队插话一并丢弃
+        for request_id, pending in list(self.approvals.items()):  # 取消时别让确认白等到超时
+            if self.approval_sessions.get(request_id) == session_id:
+                pending.approved = False
+                pending.event.set()

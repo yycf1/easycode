@@ -138,3 +138,26 @@ def test_tool_dataclass_is_minimal_surface():
     assert [schema["function"]["name"] for schema in schemas] == list(registry.names())
     assert all("parameters" in schema["function"] for schema in schemas)
     assert isinstance(Tool, type)
+
+
+# ---- P6：工具面小修（命中上限可调、多匹配给首处位置） -------------------------
+
+def test_grep_max_hits_is_configurable(tmp_path):
+    (tmp_path / "big.log").write_text("\n".join(f"hit {index}" for index in range(50)), encoding="utf-8")
+    registry = build_registry({"grep"})
+    ctx = make_ctx(tmp_path)
+    full = dispatch(registry, "grep", {"pattern": "hit"}, ctx)
+    assert full["details"]["hits"] == 50 and full["details"]["truncated"] is False
+    capped = dispatch(registry, "grep", {"pattern": "hit", "max_hits": 5}, ctx)
+    assert capped["details"]["hits"] == 5 and capped["details"]["max_hits"] == 5
+    assert capped["details"]["truncated"] is True and "已截断" in capped["output"]
+    # 上限不会被参数撑爆内存：超过 2000 按 2000 收口
+    assert dispatch(registry, "grep", {"pattern": "hit", "max_hits": 99999}, ctx)["details"]["max_hits"] == 2000
+
+
+def test_edit_multi_match_reports_first_location(tmp_path):
+    (tmp_path / "dup.py").write_text("a = 1\nb = 2\na = 1\n", encoding="utf-8")
+    registry = build_registry()
+    result = dispatch(registry, "edit", {"path": "dup.py", "old": "a = 1", "new": "a = 9"}, make_ctx(tmp_path))
+    assert result["ok"] is False
+    assert "匹配 2 处" in result["output"] and "第 1 行" in result["output"]  # 直接给出首处，省一轮 read

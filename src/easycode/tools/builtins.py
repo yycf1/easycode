@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import easycode.policy as policy
 from easycode.tools import Registry, Tool
 
 SKIP_DIRS = {".git", "__pycache__", ".easycode", "node_modules", ".venv", ".pytest_cache"}
@@ -26,6 +27,26 @@ def _resolve(workspace: Path, path: str) -> Path:
 
 def _rel(workspace: Path, path: Path) -> str:
     return str(path.relative_to(workspace)).replace("\\", "/")
+
+
+def _protected(ctx):
+    """会话可覆盖只读名单（测试、特殊项目）；None 表示用 policy 的默认名单。"""
+    return policy.DEFAULT_PROTECTED if ctx.protected is None else ctx.protected
+
+
+def _guard_write(ctx, rel):
+    """写前策略校验：拒写记进 ctx.denied（供 diff_summary 标红）后原样抛回。"""
+    try:
+        policy.check_write(rel, _protected(ctx))
+    except policy.PolicyDenied:
+        if rel not in ctx.denied:
+            ctx.denied.append(rel)
+        raise
+
+
+def _record_write(ctx, rel):
+    if rel not in ctx.written:
+        ctx.written.append(rel)
 
 
 # ---- read --------------------------------------------------------------------
@@ -75,12 +96,14 @@ WRITE_PARAMETERS = {
 def write_tool():
     def run(args, ctx):
         path = _resolve(ctx.workspace, str(args.get("path", "")))
+        rel = _rel(ctx.workspace, path)
+        _guard_write(ctx, rel)
         content = str(args.get("content", ""))
         existed = path.is_file()
         before = path.read_text(encoding="utf-8", errors="replace") if existed else ""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
-        rel = _rel(ctx.workspace, path)
+        _record_write(ctx, rel)
         action = "覆盖" if existed else "创建"
         return f"已{action} {rel}（{len(content)} 字符，{len(content.splitlines())} 行）", {
             "path": rel, "created": not existed, "chars": len(content),
@@ -107,8 +130,10 @@ EDIT_PARAMETERS = {
 def edit_tool():
     def run(args, ctx):
         path = _resolve(ctx.workspace, str(args.get("path", "")))
+        rel = _rel(ctx.workspace, path)
         if not path.is_file():
             raise ValueError(f"文件不存在或不是普通文件：{args.get('path')}")
+        _guard_write(ctx, rel)
         old, new = str(args.get("old", "")), str(args.get("new", ""))
         if not old:
             raise ValueError("old 不能为空。")
@@ -117,9 +142,14 @@ def edit_tool():
         if count == 0:
             raise ValueError("old 在文件中未找到；请先 read 确认精确内容（含空白与缩进）。")
         if count > 1:
-            raise ValueError(f"old 匹配 {count} 处，需要唯一匹配；请扩大上下文片段后重试。")
+            # 多匹配时直接给出首处位置与上下文，省掉模型再 read 一圈的往返
+            first = text.index(old)
+            line = text.count("\n", 0, first) + 1
+            preview = text.splitlines()[line - 1].strip()[:120]
+            raise ValueError(f"old 匹配 {count} 处，需要唯一匹配；首处在第 {line} 行：{preview}。"
+                             "请扩大上下文片段（带上相邻行）后重试。")
         path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
-        rel = _rel(ctx.workspace, path)
+        _record_write(ctx, rel)
         return f"已修改 {rel}（替换 1 处，{len(old)} → {len(new)} 字符）", {
             "path": rel, "replacements": 1, "old": old, "new": new}
 
@@ -146,6 +176,13 @@ def bash_tool():
         command = str(args.get("command", "")).strip()
         if not command:
             raise ValueError("command 不能为空。")
+        decision, reason = policy.guard_command(command)
+        if decision == "need_confirm":  # 危险命令不直接执行，转人工点头（默认超时即拒绝）
+            if ctx.approve is None:
+                raise ValueError(f"这条命令被判定为危险操作（{reason}），当前会话没有确认通道；"
+                                 "请换一种更安全的做法，或让用户手工执行。")
+            if not ctx.approve("bash", command):
+                raise ValueError(f"用户拒绝执行该命令（{reason}）；请换一种做法，不要原样重试。")
         timeout = max(1, min(int(args.get("timeout") or ctx.command_timeout), 600))
         result = ctx.runner.run_command(ctx.workspace, command, timeout,
                                         cancel=ctx.cancel, image=ctx.image)
@@ -193,6 +230,8 @@ GREP_PARAMETERS = {
     "properties": {
         "pattern": {"type": "string", "description": "要查找的文本（大小写不敏感的子串匹配）"},
         "path": {"type": "string", "description": "搜索起点（文件或目录），默认整个工作目录"},
+        "max_hits": {"type": "integer", "minimum": 1,
+                     "description": "命中数上限，默认 200（上限 2000）；命中多时用更长的 pattern 缩小范围"},
     },
     "required": ["pattern"],
 }
@@ -203,12 +242,14 @@ def grep_tool():
         pattern = str(args.get("pattern", ""))
         if not pattern:
             raise ValueError("pattern 不能为空。")
+        cap = max(1, min(int(args.get("max_hits") or 200), 2000))
         base = _resolve(ctx.workspace, str(args.get("path") or "."))
         needle = pattern.casefold()
         hits, searched = [], 0
         files = [base] if base.is_file() else (
             path for path in base.rglob("*") if path.is_file()
             and not (set(path.parts) & SKIP_DIRS or any(part in SKIP_DIRS for part in path.parts)))
+        truncated = False
         for path in files:
             searched += 1
             try:
@@ -218,14 +259,16 @@ def grep_tool():
             for number, line in enumerate(lines, 1):
                 if needle in line.casefold():
                     hits.append(f"{_rel(ctx.workspace, path)}:{number}: {line.strip()[:200]}")
-                    if len(hits) >= 200:
+                    if len(hits) >= cap:
                         break
-            if len(hits) >= 200:
-                hits.append("…（命中过多，已截断）")
+            if len(hits) >= cap:
+                truncated = True
                 break
         header = f"共 {len(hits)} 处命中（扫描 {searched} 个文件）" if hits else "没有命中"
-        return (header + ("\n" + "\n".join(hits) if hits else "")), {
-            "hits": len(hits), "searched_files": searched}
+        body = "\n".join(hits) + (f"\n…（命中超过 {cap} 条，已截断；用更长的 pattern 或 max_hits 收窄）"
+                                  if truncated else "")
+        return (header + ("\n" + body if hits else "")), {
+            "hits": len(hits), "searched_files": searched, "max_hits": cap, "truncated": truncated}
 
     return Tool(name="grep", description="在整个工作目录按子串查找文本（大小写不敏感），返回 文件:行号: 内容 列表。",
                 parameters=GREP_PARAMETERS, run=run)

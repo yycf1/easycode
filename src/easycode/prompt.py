@@ -22,6 +22,7 @@ SHELL_HINT_LOCAL_POSIX = "注意：bash 使用 POSIX shell 语法；工作目录
 SHELL_HINT_DOCKER = "注意：bash 是一次性加固容器内的 Linux sh（断网、非 root），工作目录挂载在 /workspace。"
 
 AGENTS_CLIP = 8000
+MEMORY_LIMIT_CHARS = 800
 
 
 def shell_hint(backend=None) -> str:
@@ -30,6 +31,18 @@ def shell_hint(backend=None) -> str:
     if backend == "local":
         return SHELL_HINT_LOCAL_NT if os.name == "nt" else SHELL_HINT_LOCAL_POSIX
     return ""
+
+
+def memory_block(entries) -> str:
+    """把召回的会话记忆拼成提示段；空召回返回空串（不留空标题污染提示）。"""
+    lines = [entry.prompt_line() for entry in entries or [] if getattr(entry, "title", "")]
+    if not lines:
+        return ""
+    body = "\n".join(lines)
+    if len(body) > MEMORY_LIMIT_CHARS:
+        body = body[:MEMORY_LIMIT_CHARS] + "\n…（记忆过长，已截断）"
+    return ("\n\n# 相关记忆\n\n以下是此前同类任务沉淀下来的做法（可直接参考，"
+            "与当前代码不符时以代码为准）：\n\n" + body)
 
 
 def load_agents_md(workspace: Path) -> str:
@@ -50,11 +63,12 @@ def load_agents_md(workspace: Path) -> str:
     return joined
 
 
-def system_prompt(workspace, backend=None) -> str:
+def system_prompt(workspace, backend=None, memories=None) -> str:
     prompt = PROMPT.format(workspace=workspace)
     hint = shell_hint(backend)
     if hint:
         prompt += "\n" + hint
+    prompt += memory_block(memories)
     agents = load_agents_md(workspace)
     if agents:
         prompt += "\n\n# 用户自定义指令（AGENTS.md）\n\n" + agents

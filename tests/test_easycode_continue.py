@@ -50,6 +50,9 @@ def wait_terminal(testclient, session_id, timeout=10):
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("EASYCODE_DATA_DIR", str(tmp_path / "easycode-data"))
+    # 记忆提炼会在会话结束后多发一次模型调用；这些用例断言的是脚本化客户端的
+    # 调用序列，所以显式关掉提炼（默认是开的，提炼本身由 test_memory.py 覆盖）。
+    monkeypatch.setenv("EASYCODE_MEMORY", "0")
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "a.txt").write_text("hello\n", encoding="utf-8")

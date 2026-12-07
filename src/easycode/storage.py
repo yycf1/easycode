@@ -127,7 +127,7 @@ class Store:
         会话本身可继续（continue 语义），终态由用户决定是否追加指令。
         """
         with self.connect() as db:
-            rows = db.execute("SELECT id FROM tasks WHERE status IN ('running','queued')").fetchall()
+            rows = db.execute("SELECT id FROM tasks WHERE status IN ('running','queued','waiting_approval')").fetchall()
         for row in rows:
             session_id = row["id"]
             self.update(session_id, status="interrupted",

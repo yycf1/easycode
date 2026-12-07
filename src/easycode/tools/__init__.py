@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -15,6 +15,10 @@ class ToolContext:
     cancel: threading.Event | None = None
     command_timeout: int = 60
     image: str | None = None
+    approve: Callable[[str, str], bool] | None = None   # (kind, detail) -> 用户是否点头（P3）
+    written: list[str] = field(default_factory=list)     # 本会话写过的相对路径（diff 边界用）
+    denied: list[str] = field(default_factory=list)      # 被策略拒写的路径
+    protected: tuple[str, ...] | None = None             # 覆盖默认只读名单；None = 用 policy 默认
 
 
 @dataclass

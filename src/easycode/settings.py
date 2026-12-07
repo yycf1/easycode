@@ -42,6 +42,19 @@ class Settings:
     def model_ready(self):
         return bool(self.model and self.base_url and self.api_key)
 
+    @property
+    def memory_enabled(self):
+        """会话记忆沉淀开关（EASYCODE_MEMORY=0 关掉）；默认开。"""
+        return os.getenv("EASYCODE_MEMORY", "1").strip().lower() not in {"0", "off", "false", "no"}
+
+    @property
+    def context_budget(self):
+        """上下文预算（估算 token），超过就折叠历史步（P1 的 L3）。"""
+        try:
+            return max(2000, int(os.getenv("EASYCODE_CONTEXT_BUDGET", "16000")))
+        except ValueError:
+            return 16000
+
     def public(self):
         import shutil
         return {"name": "EasyCode", "model": self.model, "model_configured": self.model_ready,

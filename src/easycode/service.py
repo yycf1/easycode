@@ -52,6 +52,18 @@ def _close_quietly(client):
             pass
 
 
+def _observed(client):
+    """上次模型调用的真实用量（prompt_tokens 与请求字符数），供压缩预算折算。
+
+    脚本化的测试客户端没有这两个属性（或值为 None）时返回 None，压缩退回 2.5 估算。
+    """
+    tokens = getattr(client, "last_prompt_tokens", None)
+    chars = getattr(client, "last_prompt_chars", None)
+    if tokens is None or chars is None:
+        return None
+    return {"prompt_tokens": tokens, "chars": chars}
+
+
 class SessionService:
     def __init__(self, settings):
         self.settings = settings
@@ -192,7 +204,8 @@ class SessionService:
             self.store.event(session_id, "message_delta", {"text": text, "seq": seq})
 
         client = ChatCompletionsClient(model=self.settings.model, base_url=self.settings.base_url,
-                                       api_key=self.settings.api_key, on_delta=on_delta)
+                                       api_key=self.settings.api_key, on_delta=on_delta,
+                                       max_tokens=self.settings.max_tokens)
 
         def on_event(kind, data):
             self.store.event(session_id, kind, data)
@@ -203,7 +216,8 @@ class SessionService:
                                 on_event=on_event, cancel=cancel,
                                 steer_source=lambda: self.store.take_queued(session_id),
                                 max_steps=max_steps, max_cost=max_cost, max_seconds=max_seconds,
-                                compactor=lambda items: context.compact(items, budget=self.context_budget))
+                                compactor=lambda items: context.compact(
+                                    items, budget=self.context_budget, observed=_observed(client)))
         except Exception as error:  # 编排层兜底；循环内部已捕获 provider 异常
             self.store.event(session_id, "error", {"message": str(error)})
             result = {"stop_reason": "provider_error", "error": str(error)}

@@ -19,6 +19,7 @@ class FakeClient:
 
     def __init__(self, *, model, base_url, api_key, on_delta=None, max_tokens=0, temperature=0):
         self.on_delta = on_delta
+        self.max_tokens = max_tokens
         self.tokens = {"prompt": 5, "completion": 2}
         self.cached_tokens = 0
         self.cost_estimate = 0.001
@@ -125,3 +126,21 @@ def test_delete_removes_session_and_events(client):
     assert client.delete(f"/api/sessions/{created['id']}").status_code == 200
     assert client.get(f"/api/sessions/{created['id']}").status_code == 404
     assert all(session["id"] != created["id"] for session in client.get("/api/sessions").json())
+
+
+def test_client_gets_max_tokens_and_compactor_gets_observed(client, monkeypatch):
+    """service 建客户端时传输出上限；压缩折算用真实用量（脚本客户端没有 → None 退回估算）。"""
+    from easycode.service import _observed
+    created = client.post("/api/sessions", json={"cwd": client.workspace, "task": "看看 a.txt",
+                                                 "backend": "local", "tools": ["read"]}).json()
+    wait_terminal(client, created["id"])
+    assert FakeClient.instances[-1].max_tokens == 8192       # EASYCODE_MAX_TOKENS 默认值
+    assert _observed(FakeClient.instances[-1]) is None       # 脚本客户端没有真实用量
+    monkeypatch.setenv("EASYCODE_MAX_TOKENS", "2048")
+    created = client.post("/api/sessions", json={"cwd": client.workspace, "task": "再看一眼",
+                                                 "backend": "local", "tools": ["read"]}).json()
+    wait_terminal(client, created["id"])
+    assert FakeClient.instances[-1].max_tokens == 2048
+    scripted = FakeClient(model="m", base_url="https://easy.invalid/v1", api_key="k")
+    scripted.last_prompt_tokens, scripted.last_prompt_chars = 100, 250
+    assert _observed(scripted) == {"prompt_tokens": 100, "chars": 250}

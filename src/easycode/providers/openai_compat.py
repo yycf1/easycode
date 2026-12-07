@@ -17,7 +17,14 @@ RETRY_STATUSES = {429, 500, 502, 503}
 
 
 class ProviderError(RuntimeError):
-    """传输/协议层失败；消息不携带供应商响应正文。"""
+    """传输/协议层失败；消息不携带供应商响应正文。
+
+    status_code 是 HTTP 状态码（如 400）；传输类失败（连接/超时）为 None。
+    """
+
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class _RetryStatus(Exception):
@@ -30,7 +37,7 @@ class ChatCompletionsClient:
     """一个实例绑定一个模型配置；usage 与费用跨调用累计在实例上。"""
 
     def __init__(self, *, model, base_url, api_key, client=None, on_delta=None,
-                 max_tokens=4096, temperature=0):
+                 max_tokens=8192, temperature=0):
         self.model = model
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key
@@ -44,10 +51,21 @@ class ChatCompletionsClient:
         self.cost_estimate = None
         self.calls = 0
         self._streamed = False
+        # 最近一次调用的观测值，供压缩预算折算（observed）与截断提示使用
+        self.last_finish_reason = None   # 最后一个非空的 choices[0].finish_reason
+        self.last_prompt_tokens = None   # usage.prompt_tokens；接口没给就是 None
+        self.last_prompt_chars = 0       # 本次请求 messages 的字符总数
 
     def query(self, messages, tools=None, cancel=None):
-        """一次补全；返回 assistant 消息 dict（有工具调用带原生 tool_calls，否则只有 content）。"""
+        """一次补全；返回 assistant 消息 dict（有工具调用带原生 tool_calls，否则只有 content）。
+
+        结束原因为 length（输出被截断）时额外带 "truncated": True——这个键只给
+        循环看（用于生成「把内容拆小」的提示），回喂前会被剥掉，不发给模型。
+        """
         self.calls += 1
+        self.last_finish_reason = None
+        self.last_prompt_tokens = None
+        self.last_prompt_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
         payload = {"model": self.model, "messages": messages,
                    "temperature": self.temperature, "max_tokens": self.max_tokens}
         if tools:
@@ -60,17 +78,23 @@ class ChatCompletionsClient:
                 if self.on_delta is None:
                     body = self._post(payload)
                     usage = body.get("usage") or {}
-                    message = (body.get("choices") or [{}])[0].get("message") or {}
+                    choice = (body.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
                     content = message.get("content") or ""
                     tool_calls = _normalize_calls(message.get("tool_calls") or [])
+                    if choice.get("finish_reason"):
+                        self.last_finish_reason = choice["finish_reason"]
                     aborted = bool(cancel and cancel.is_set())
                 else:
-                    content, tool_calls, usage, aborted = self._stream(payload, cancel)
+                    content, tool_calls, usage, finish, aborted = self._stream(payload, cancel)
+                    if finish:
+                        self.last_finish_reason = finish
             except _RetryStatus as retry:
                 if attempt == 0:
                     time.sleep(1)
                     continue
-                raise ProviderError(f"模型接口返回 HTTP {retry.status}；未保存响应正文。") from None
+                raise ProviderError(f"模型接口返回 HTTP {retry.status}；未保存响应正文。",
+                                    status_code=retry.status) from None
             except httpx.HTTPError:
                 if attempt == 0:
                     self._reset_stream()
@@ -79,11 +103,14 @@ class ChatCompletionsClient:
                 raise ProviderError("模型连接失败；请检查接口地址、网络与超时配置。") from None
             break
         self._account(usage)
+        self.last_prompt_tokens = usage.get("prompt_tokens")
         message = {"role": "assistant", "content": content}
         if tool_calls:
             message["tool_calls"] = tool_calls
         if aborted:
             message["aborted"] = True
+        if self.last_finish_reason == "length":
+            message["truncated"] = True
         return message
 
     def close(self):
@@ -98,13 +125,15 @@ class ChatCompletionsClient:
         if response.status_code in RETRY_STATUSES:
             raise _RetryStatus(response.status_code)
         if response.is_error:
-            raise ProviderError(f"模型接口返回 HTTP {response.status_code}；未保存响应正文。")
+            raise ProviderError(f"模型接口返回 HTTP {response.status_code}；未保存响应正文。",
+                                status_code=response.status_code)
         return response.json()
 
     def _stream(self, payload, cancel):
         """SSE 增量：正文按节流回调外发，工具调用参数静默拼装；取消返回部分结果。"""
         parts, pending, seq = [], [], 0
         pending_calls, last_flush, usage = {}, time.monotonic(), {}
+        finish = None
         aborted = False
         with self.client.stream("POST", self.base_url + "/chat/completions", headers=self._headers(),
                                 json={**payload, "stream": True,
@@ -112,7 +141,8 @@ class ChatCompletionsClient:
             if response.status_code in RETRY_STATUSES:
                 raise _RetryStatus(response.status_code)
             if response.is_error:
-                raise ProviderError(f"模型接口返回 HTTP {response.status_code}；未保存响应正文。")
+                raise ProviderError(f"模型接口返回 HTTP {response.status_code}；未保存响应正文。",
+                                    status_code=response.status_code)
             for line in response.iter_lines():
                 if cancel is not None and cancel.is_set():
                     aborted = True
@@ -131,6 +161,8 @@ class ChatCompletionsClient:
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                 choices = chunk.get("choices") or []
+                if choices and choices[0].get("finish_reason"):
+                    finish = choices[0]["finish_reason"]  # 取最后一个非空的结束原因
                 delta = (choices[0].get("delta") or {}) if choices else {}
                 text = delta.get("content")
                 if text:
@@ -159,7 +191,7 @@ class ChatCompletionsClient:
         tool_calls = [{"id": item["id"] or f"call_{index}", "type": "function",
                        "function": {"name": item["name"], "arguments": item["arguments"] or "{}"}}
                       for index, item in sorted(pending_calls.items())]
-        return "".join(parts), tool_calls, usage, aborted
+        return "".join(parts), tool_calls, usage, finish, aborted
 
     def _reset_stream(self):
         if self.on_delta is not None and self._streamed:

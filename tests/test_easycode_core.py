@@ -226,6 +226,7 @@ def test_client_parses_native_tool_calls_and_accounts_usage():
                            tools=[{"type": "function", "function": {"name": "read"}}])
     assert seen["auth"] == "Bearer test-key-never-public"
     assert seen["tools"][0]["function"]["name"] == "read"
+    assert client.max_tokens == 8192                 # 输出上限默认 8192
     assert message["content"] == "先读文件"
     assert client.tokens == {"prompt": 100, "completion": 10}
     assert client.cached_tokens == 40
@@ -252,6 +253,78 @@ def test_client_error_message_never_carries_provider_body():
     with pytest.raises(ProviderError) as error:
         client.query([{"role": "user", "content": "hi"}])
     assert "401" in str(error.value) and "test-key-never-public" not in str(error.value)
+    assert error.value.status_code == 401            # HTTP 类失败带状态码
+
+
+def test_provider_error_carries_status_code_and_transport_is_none():
+    def bad_request(request):
+        return httpx.Response(400, text="bad request")
+    client = make_client(bad_request)
+    with pytest.raises(ProviderError) as error:
+        client.query([{"role": "user", "content": "hi"}])
+    assert error.value.status_code == 400            # 循环的紧急折叠只认 400
+
+    def broken(request):
+        raise httpx.ConnectError("boom")
+    transport_client = make_client(broken)
+    with pytest.raises(ProviderError) as transport_error:
+        transport_client.query([{"role": "user", "content": "hi"}])
+    assert transport_error.value.status_code is None  # 传输类失败没有状态码
+
+
+def test_client_records_finish_reason_and_truncation():
+    def handler(request):
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "写到一半"},
+                                                      "finish_reason": "length"}],
+                                        "usage": {"prompt_tokens": 30, "completion_tokens": 8192}})
+    client = make_client(handler)
+    message = client.query([{"role": "user", "content": "写"}])
+    assert client.last_finish_reason == "length"
+    assert message["truncated"] is True              # 只给循环看的标记
+    assert client.last_prompt_tokens == 30
+    # 正常结束：没有 truncated 标记
+    def stop_handler(request):
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"},
+                                                      "finish_reason": "stop"}], "usage": {}})
+    stop_client = make_client(stop_handler)
+    message = stop_client.query([{"role": "user", "content": "写"}])
+    assert stop_client.last_finish_reason == "stop"
+    assert "truncated" not in message
+    assert stop_client.last_prompt_tokens is None     # 没给 usage 就是 None
+
+
+def test_client_records_request_chars_and_streaming_finish_reason():
+    seen = {}
+    body = "".join([
+        'data: {"choices":[{"delta":{"content":"部分"}}]}\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+        'data: {"usage":{"prompt_tokens":11,"completion_tokens":4},"choices":[]}\n\n',
+        'data: [DONE]\n\n',
+    ]).encode()
+
+    def handler(request):
+        seen["messages"] = json.loads(request.content)["messages"]
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    client = make_client(handler, on_delta=lambda text, seq: None)  # 走流式路径
+    messages = [{"role": "system", "content": "系统提示"}, {"role": "user", "content": "任务"}]
+    client.query(messages)
+    assert client.last_finish_reason == "length"      # 流式也取最后一个非空 finish_reason
+    assert client.last_prompt_tokens == 11
+    expected_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+    assert client.last_prompt_chars == expected_chars
+    assert seen["messages"] == messages
+
+
+def test_settings_max_tokens_reads_env_with_floor(monkeypatch):
+    monkeypatch.delenv("EASYCODE_MAX_TOKENS", raising=False)
+    assert Settings().max_tokens == 8192              # 默认值从 4096 提到 8192
+    monkeypatch.setenv("EASYCODE_MAX_TOKENS", "not-a-number")
+    assert Settings().max_tokens == 8192              # 非法回退
+    monkeypatch.setenv("EASYCODE_MAX_TOKENS", "2048")
+    assert Settings().max_tokens == 2048
+    monkeypatch.setenv("EASYCODE_MAX_TOKENS", "512")
+    assert Settings().max_tokens == 1024              # 下限 1024
 
 
 def test_client_streaming_assembles_text_and_tool_call_fragments():

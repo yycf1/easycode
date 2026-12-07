@@ -19,12 +19,14 @@ Agent 有四工具（read/bash/edit/write），其中 **bash 是唯一的任意�
 | `--cpus 1` / `--memory 512m` / `--pids-limit 64` | 资源耗尽 | 死循环烧 CPU、吃内存、fork 炸弹都被封顶 |
 | `--pull never` | 隐式联网拉镜像 | 绝不联网拉镜像；镜像必须由操作员预先构建 |
 | `--rm` + `finally: docker rm -f` | 残留容器 | 超时/取消后强制清理（finally 兜底，取消杀掉 docker client 也能清干净） |
-| `--mount type=bind,…→/workspace`（**可写**） | —— | 工作区就是用户给的真实目录，agent 要在里面改文件——可写是设计而非疏漏 |
+| `--mount type=bind,…→/workspace`（**可写**） | —— | 工作区就是用户给的真实目录，agent 要在里面改文件——可写是设计而非疏漏；改动历史靠会话事件流回放，文件可按会话改动记录还原成会话开始前的样子 |
 | 每条命令唯一 `--name easycode-cmd-<uuid>` | 串扰/清理错对象 | 命名可追踪，超时清理精确命中 |
 
-**`--read-only` 与可写挂载的边界**（Windows/9p 实测）：`--read-only` 只锁容器根文件系统；
-bind mount 的写入落在宿主机（uid 10001）。所以容器能改工作区（agent 的本职），但改不了
-系统层、装不了依赖、起不了常驻服务。
+**可写挂载不在 `--read-only` 保护内**（Windows/9p 实测）：`--read-only` 只锁容器根文件
+系统；bind mount 的写入落在宿主机（uid 10001）。所以容器能改工作区（agent 的本职），
+但改不了系统层、装不了依赖、起不了常驻服务——容器内可写的只有工作区挂载点与 /tmp。
+（9p 是 Docker Desktop 把宿主目录共享进 Linux 虚拟机的文件协议，Windows 上的工作区
+挂载走这条路，写入同样直接落在宿主目录。）
 
 ## 为什么这样设计（三层回答）
 
@@ -46,17 +48,6 @@ bind mount 的写入落在宿主机（uid 10001）。所以容器能改工作区
 
 探测结果带 `state` / `server_version` / `image` / `image_ready` / `reason` 字段；`DockerRunner(require_image=False)` 只查引擎、不查镜像，`DockerRunner(check=False)` 跳过全部探测。三态细节与处理办法见 `docs/本机运行方式.md`。
 
-## 诚实边界（面试主动说）
-
-- 不声称防容器逃逸；实测覆盖：非 root UID、根文件系统只读、无外部网络接口、外网连接失败、
-  超时终止与容器清理（`tests/test_runners.py::test_docker_run_command_roundtrip_and_timeout`，
-  无 Docker 引擎时自动 skip）。
-- 工作区可写意味着容器内代码可以改用户文件——这是通用编程 agent 的本职（pi 语义）；
-  历史可回放靠会话事件流，文件安全靠用户自己的版本控制。
-- LocalRunner 仅限可信目录且需显式开启；本地执行的密钥过滤是环境变量级的，不防进程内读取。
-- POSIX 上容器以宿主 `uid:gid` 运行（root 仍用镜像内置的 10001），仍是非 root；这样容器
-  写出的工作区文件属主是宿主用户，用户自己能改能删（Windows 没有 `os.getuid`，沿用 `10001:10001`）。
-
 ## 亲手验证三个失败（学习实验）
 
 镜像构建后，把 `DockerRunner.command_run` 生成的命令手动跑一遍（工作区换成临时目录）：
@@ -76,6 +67,8 @@ docker run --rm --user 10001:10001 easycode-python:latest id
 
 ## 验证记录位置
 
-- 加固 argv 与 roundtrip/超时用例：`tests/test_runners.py`
+- 加固 argv 与 docker 约束用例（非 root UID、只读根文件系统、无外部网络接口、
+  外网连接失败、超时终止与容器清理）：`tests/test_runners.py`
+  （`test_docker_run_command_roundtrip_and_timeout`，无 Docker 引擎时自动 skip）
 - CI：`.github/workflows/ci.yml` docker 作业（Linux：构建镜像 + 跑 roundtrip 用例）
 - 沙箱 bash 的工具反馈链：`src/easycode/tools/builtins.py` bash_tool

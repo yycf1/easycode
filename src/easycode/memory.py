@@ -291,7 +291,7 @@ def summary_view(events, limit=VIEW_CHARS) -> str:
     只给「工具 ok」时提炼模型看不出这次到底动了哪些文件、跑了什么命令。
     """
     lines, used = [], 0
-    pending: list[tuple] = []          # 尚未配对的 tool_call（按发生顺序）
+    pending: list[tuple] = []          # 未配对的 tool_call（按发生顺序）
     for event in events:
         kind, data = event.get("kind"), event.get("data") or {}
         line = ""

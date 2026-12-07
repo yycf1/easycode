@@ -276,6 +276,106 @@ function renderInlineDiff(oldText, newText, context = 2) {
   return `<div class="diff-view">${out.join('')}</div>`;
 }
 
+/* ---------- 会话改动面板：纯数据函数（文案/排序/请求体，供 app.js 与测试用） ----------
+   注意：这里产出的文案会直接进界面，不得出现专业词汇（快照/git/补丁/patch/API/JSON/diff/后端/接口），
+   原因码等原始值绝不回显。 */
+const CHANGES_STATUS = {
+  added: { label: '新增', cls: 'add' },
+  modified: { label: '修改', cls: 'mod' },
+  deleted: { label: '删除', cls: 'del' },
+};
+/* 状态徽标文案：未知状态兜底为「改动」，不抛错 */
+function changesStatusInfo(status) {
+  return CHANGES_STATUS[status] || { label: '改动', cls: 'mod' };
+}
+/* 清单展示顺序：新增 → 修改 → 删除，组内按路径排（大小写不敏感，再按原值稳定） */
+function sortChangesFiles(files) {
+  const order = { added: 0, modified: 1, deleted: 2 };
+  return [...(files || [])].sort((x, y) => {
+    const ox = order[x.status] ?? 3, oy = order[y.status] ?? 3;
+    if (ox !== oy) return ox - oy;
+    const lx = String(x.path).toLowerCase(), ly = String(y.path).toLowerCase();
+    if (lx !== ly) return lx < ly ? -1 : 1;
+    return String(x.path) < String(y.path) ? -1 : String(x.path) > String(y.path) ? 1 : 0;
+  });
+}
+/* 清单超量提示：截断时给出真实总数与当前显示数（上限 500 与后端一致） */
+const CHANGES_LIST_LIMIT = 500;
+function changesListNote(truncated, total) {
+  if (!truncated) return '';
+  return `共 ${total} 个，先显示 ${CHANGES_LIST_LIMIT} 个`;
+}
+/* 入口文案与角标：不可用先说看不了；可看但数量未知引导点开；0 是「还没改」 */
+function changesEntryText(count, available) {
+  if (!available) return { text: '改动看不了', badge: '' };
+  if (count == null) return { text: '看看改动', badge: '' };
+  if (count === 0) return { text: '这次还没改文件', badge: '' };
+  return { text: `这次改了 ${count} 个文件`, badge: String(count) };
+}
+/* 单侧截断提示：改前/改后各自提示，顺序固定 */
+function changesSideNotes(beforeTruncated, afterTruncated) {
+  const notes = [];
+  if (beforeTruncated) notes.push('改前的内容太长，只显示了一部分');
+  if (afterTruncated) notes.push('改后的内容太长，只显示了一部分');
+  return notes;
+}
+/* 还原请求体：给路径清单按 paths 发，否则按 all 全部还原 */
+function restoreRequestBody(paths) {
+  if (!Array.isArray(paths) || !paths.length) return { all: true };
+  return { paths: paths.map(String) };
+}
+/* 不可用原因 → 口语说明；绝不回显原始原因码 */
+const CHANGES_REASONS = {
+  git_not_found: '这台电脑缺少记录改动需要的工具，这次改动看不了。',
+  too_many_files: '工作文件夹内容太多，这次改动看不了。',
+  timeout: '文件太多，没能在限定时间内整理出改动，先看不了。',
+  git_error: '记录改动时出了点问题，这次改动看不了。',
+};
+function changesReasonText(reason) {
+  return CHANGES_REASONS[reason] || '这次改动没记下来，暂时看不了。';
+}
+/* 面板副标题：可看时一句话交代范围与数量 */
+function changesPanelSub(count) {
+  if (count === 0) return '从会话开始到现在，还没有改过文件。';
+  if (count == null) return '从会话开始到现在的改动整理不出来。';
+  return `从会话开始到现在，改了 ${count} 个文件。恢复后不可撤销，想好再动手。`;
+}
+/* 单文件对照视图：文本走改前/改后行级对照，读不出文本时回退补丁着色，
+   二进制给固定说明。入参是单文件内容接口的响应体。 */
+function changesFileCompareHTML(data) {
+  if (!data) return '<div class="chg-note">这个文件的内容读不出来，看不了对照。</div>';
+  if (data.binary) return '<div class="chg-note">这个文件不是文本，看不了对照。</div>';
+  const notes = changesSideNotes(data.before_truncated, data.after_truncated)
+    .map((note) => `<div class="chg-note">${note}</div>`).join('');
+  let body = '';
+  if (data.before_text != null || data.after_text != null) {
+    body = renderInlineDiff(data.before_text ?? '', data.after_text ?? '');
+  } else if (data.patch != null) {
+    const colored = highlight(String(data.patch), 'diff');
+    body = `<pre class="md-code chg-patch">${colored ?? escape(String(data.patch))}</pre>`;
+  } else {
+    return `<div class="chg-compare"><div class="chg-note">这个文件的内容读不出来，看不了对照。</div></div>`;
+  }
+  return `<div class="chg-compare">${notes}${body}</div>`;
+}
+/* 清单里一行文件：路径 + 状态徽标 + 恢复按钮；expanded 为 'loading'、对照数据、
+   {error} 或 falsy（未展开）。 */
+function changesRowHTML(file, expanded) {
+  const info = changesStatusInfo(file.status);
+  const path = String(file.path);
+  const body = !expanded ? ''
+    : expanded === 'loading' ? '<div class="chg-body"><div class="chg-note">正在打开对照…</div></div>'
+    : expanded.error ? `<div class="chg-body"><div class="chg-note">这个文件的对照打开失败：${escape(String(expanded.error))}</div></div>`
+    : `<div class="chg-body">${changesFileCompareHTML(expanded)}</div>`;
+  return `<div class="chg-row${body ? ' open' : ''}" data-path="${escape(path)}">` +
+    `<button class="chg-toggle" data-toggle="${escape(path)}">` +
+    `<span class="chg-caret">${body ? '▾' : '▸'}</span>` +
+    `<span class="chg-path mono" title="${escape(path)}">${escape(path)}</span>` +
+    `<span class="chg-badge ${info.cls}">${escape(info.label)}</span></button>` +
+    `<button class="chg-restore" data-restore="${escape(path)}" title="把这个文件恢复成会话开始前的样子">恢复这个文件</button>` +
+    body + '</div>';
+}
+
 /* ---------- 工具块（pending → result 原位替换，由 app.js 编排） ---------- */
 const TOOL_ICONS = { read: '📄', bash: '$', edit: '✎', write: '✚', ls: '▤', grep: '🔍' };
 function toolArgsSummary(name, args) {

@@ -2,7 +2,8 @@
    EasyCode — chat-first 前端（T7 版）
    职责：状态、API、SSE、DOM 编排。纯渲染函数在 render.js
    （escape/markdown/语法高亮/diff/工具块 HTML），本文件不拼装富 HTML。
-   结构：状态 → 主题 → API → 流式渲染 → 会话列表 → 事件流渲染 →
+   结构：状态 → 主题 → API → 流式渲染 → 会话列表 → 危险命令确认 →
+   会话改动面板（清单/对照/还原）→ 事件流渲染 →
    composer（新会话/steering/continue）→ SSE → 对话框。
    ============================================================ */
 'use strict';
@@ -11,6 +12,7 @@ const state = {
   sessions: [], selected: null, session: null, config: null, providers: [], modelInfo: null,
   live: null, liveBuf: '', eventIds: new Set(), pending: [], stick: true,
   usageList: [], stepCount: 0, sessionFilter: '', approvals: {},
+  changes: { available: false, reason: null, count: null, summary: null, expanded: {} },
 };
 
 const TERMINAL = new Set(['completed', 'error', 'cancelled', 'max_steps', 'max_cost', 'max_seconds', 'interrupted', 'empty_response']);
@@ -224,6 +226,134 @@ function resolveApproval(data) {
   delete state.approvals[data.request_id];
 }
 
+/* ---------- 会话改动面板（入口角标 + 清单 + 单文件对照 + 两步确认还原） ----------
+   入口常驻顶栏：有改动报数量，看不了就说明原因；面板数据实时取自改动清单。
+   还原沿用会话删除的两步确认（先点一下变成「确认」，再点才执行）。 */
+function resetChangesState() {
+  state.changes = { available: false, reason: null, count: null, summary: null, expanded: {} };
+}
+function updateChangesEntry() {
+  const button = $('changes-btn');
+  if (!state.selected) { button.classList.add('hidden'); return; }
+  const entry = changesEntryText(state.changes.count, state.changes.available);
+  button.classList.remove('hidden');
+  button.classList.toggle('dim', !state.changes.available);
+  button.title = state.changes.available ? '点开看看这次改了什么' : changesReasonText(state.changes.reason);
+  button.innerHTML = `<span class="chg-entry-text">${escape(entry.text)}</span>` +
+    (entry.badge ? `<span class="chg-entry-count">${escape(entry.badge)}</span>` : '');
+}
+/* 会话行 / changes_summary 事件共用的轻量状态（只够点亮入口） */
+function setChangesRecord(record) {
+  const r = record || {};
+  state.changes.available = !!(r.before && r.after);
+  state.changes.reason = state.changes.available ? null : (r.reason || null);
+  state.changes.count = state.changes.available ? (r.count ?? null) : null;
+  updateChangesEntry();
+}
+/* 清单接口的完整响应：点亮入口 + 面板开着就重画 */
+function applyChangesSummary(summary) {
+  state.changes.summary = summary;
+  setChangesRecord(summary);
+  const files = (summary && summary.files) || [];
+  for (const path of Object.keys(state.changes.expanded)) {
+    if (!files.some((file) => file.path === path)) delete state.changes.expanded[path];
+  }
+  if ($('changes-dialog').open) renderChangesPanel();
+}
+async function loadChangesSummary() {
+  if (!state.selected) return;
+  try { applyChangesSummary(await api(`/api/sessions/${state.selected}/changes`)); }
+  catch { /* 会话可能已被删：入口维持现状即可 */ }
+}
+function openChangesDialog() {
+  $('changes-dialog').showModal();
+  renderChangesPanel();  // 先画占位/上次内容，数据随后刷新
+  loadChangesSummary();
+}
+function renderChangesPanel() {
+  const summary = state.changes.summary;
+  const restoreAll = $('changes-restore-all');
+  restoreAll.dataset.armed = '';
+  restoreAll.classList.remove('armed');
+  restoreAll.textContent = '全部恢复成会话开始前的样子';
+  if (!summary) {
+    $('changes-sub').textContent = '正在打开…';
+    $('changes-list').innerHTML = '';
+    restoreAll.classList.add('hidden');
+    return;
+  }
+  restoreAll.classList.toggle('hidden', !(summary.available && (summary.files || []).length));
+  if (!summary.available) {
+    $('changes-sub').textContent = '';
+    $('changes-list').innerHTML = `<div class="chg-unavailable">${escape(changesReasonText(summary.reason || state.changes.reason))}</div>`;
+    $('changes-list').classList.add('empty');
+    return;
+  }
+  $('changes-list').classList.remove('empty');
+  $('changes-sub').textContent = changesPanelSub(summary.count ?? (summary.files || []).length);
+  const files = sortChangesFiles(summary.files || []);
+  const note = changesListNote(summary.truncated, summary.total);
+  if (!files.length) {
+    $('changes-list').innerHTML = '<div class="chg-empty">这次还没改文件。</div>';
+    return;
+  }
+  $('changes-list').innerHTML = (note ? `<div class="chg-list-note">${escape(note)}</div>` : '')
+    + files.map((file) => changesRowHTML(file, state.changes.expanded[file.path])).join('');
+  $('changes-list').querySelectorAll('[data-toggle]').forEach((node) => {
+    node.onclick = () => toggleChangeFile(node.dataset.toggle);
+  });
+  $('changes-list').querySelectorAll('[data-restore]').forEach((button) => {
+    button.onclick = (e) => { e.stopPropagation(); armRestore(button, '恢复这个文件', '确认恢复', () => doRestore([button.dataset.restore])); };
+  });
+}
+async function toggleChangeFile(path) {
+  const expanded = state.changes.expanded;
+  if (expanded[path]) { delete expanded[path]; renderChangesPanel(); return; }
+  expanded[path] = 'loading';
+  renderChangesPanel();
+  try {
+    expanded[path] = await api(`/api/sessions/${state.selected}/changes/file?path=${encodeURIComponent(path)}`);
+  } catch (error) {
+    expanded[path] = { error: error.message };
+  }
+  renderChangesPanel();
+}
+/* 两步确认：第一下只进入待确认态，2.5 秒内不再点就自动退回 */
+function armRestore(button, label, confirmLabel, onConfirm) {
+  if (button.dataset.armed !== 'yes') {
+    button.dataset.armed = 'yes';
+    button.classList.add('armed');
+    button.textContent = confirmLabel;
+    setTimeout(() => {
+      if (button.dataset.armed === 'yes') {
+        button.dataset.armed = '';
+        button.classList.remove('armed');
+        button.textContent = label;
+      }
+    }, 2500);
+    return;
+  }
+  button.dataset.armed = '';
+  button.classList.remove('armed');
+  button.textContent = label;
+  onConfirm();
+}
+async function doRestore(paths) {
+  const all = !paths || !paths.length;
+  const previous = state.changes.summary;
+  const previousCount = previous ? (previous.count ?? (previous.files || []).length) : null;
+  try {
+    const summary = await api(`/api/sessions/${state.selected}/changes/restore`, {
+      method: 'POST', body: JSON.stringify(restoreRequestBody(all ? null : paths)) });
+    toast(all && previousCount
+      ? `已把 ${previousCount} 个文件恢复成会话开始前的样子`
+      : (all ? '已全部恢复成会话开始前的样子' : `已恢复：${paths[0]}`), 'ok');
+    applyChangesSummary(summary);
+  } catch (error) {
+    toast(`恢复失败：${error.message}`, 'error');
+  }
+}
+
 /* ---------- 事件流渲染 ---------- */
 function statusChip(session) {
   const label = STATUS_LABEL[session.status] || session.status;
@@ -330,6 +460,15 @@ function appendEvent(kind, data) {
       'event meta-line');
     return;
   }
+  if (kind === 'changes_summary') {
+    setChangesRecord(data);
+    if ($('changes-dialog').open) loadChangesSummary();
+    return;
+  }
+  if (kind === 'changes_restored') {
+    loadChangesSummary();
+    return;
+  }
   if (kind === 'diff_summary' && (data.denied || []).length) {
     addNode(`<b>有 ${data.denied.length} 处写入没被允许</b><div>${escape(data.denied.join('、'))}</div>`, 'event error-card');
     return;
@@ -409,6 +548,9 @@ async function openSession(sessionId) {
   state.session = session;
   state.usageList = [];
   state.stepCount = 0;
+  resetChangesState();
+  setChangesRecord(session.changes);
+  if ($('changes-dialog').open) $('changes-dialog').close();
   renderSessions();
   closeMobileSidebar();
   clearStream();
@@ -436,6 +578,8 @@ async function openSession(sessionId) {
 }
 function showWelcome() {
   state.selected = null;
+  resetChangesState();
+  updateChangesEntry();
   closeSource();
   clearStream();
   $('topbar').hidden = true;
@@ -629,6 +773,11 @@ $('cancel-btn').onclick = async () => {
 };
 $('usage').onclick = openUsageDialog;
 $('usage-close').onclick = () => $('usage-dialog').close();
+$('changes-btn').onclick = openChangesDialog;
+$('changes-close').onclick = () => $('changes-dialog').close();
+$('changes-restore-all').onclick = function () {
+  armRestore(this, '全部恢复成会话开始前的样子', '确认全部恢复', () => doRestore(null));
+};
 $('model-chip').onclick = openModelDialog;
 $('model-provider').onchange = () => syncProviderFields(true);
 $('model-test').onclick = testModel;

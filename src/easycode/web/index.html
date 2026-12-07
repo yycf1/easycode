@@ -36,6 +36,7 @@
     <span id="status" class="status"></span>
     <span id="queue-chip" class="chip queue hidden" title="排队中的补充要求"></span>
     <span class="spacer"></span>
+    <button id="changes-btn" class="changes-btn hidden" type="button"></button>
     <button id="usage" class="usage" type="button" title="点击查看用量明细"></button>
     <a id="export-btn" class="ghost hidden" download>⇲ 导出</a>
     <button id="cancel-btn" class="ghost danger hidden">■ 停止</button>
@@ -98,12 +99,12 @@
   <label>供应商预设</label>
   <select id="model-provider" class="text-input"></select>
   <div id="provider-note" class="provider-note"></div>
-  <label>接口地址（Base URL）</label>
+  <label>服务地址（Base URL）</label>
   <input id="model-base-url" class="text-input mono" placeholder="https://api.deepseek.com/v1">
   <label>模型名称</label>
   <input id="model-name" class="text-input mono" list="model-suggestions">
   <datalist id="model-suggestions"></datalist>
-  <label>API Key <span id="key-masked" class="key-masked"></span></label>
+  <label>密钥（Key） <span id="key-masked" class="key-masked"></span></label>
   <input id="model-api-key" class="text-input mono" type="password" placeholder="留空表示沿用已保存的密钥">
   <div class="dialog-actions">
     <button id="model-test" type="button" class="ghost">测试连接</button>
@@ -124,8 +125,18 @@
     <button id="usage-close" type="button" class="ghost">关闭</button>
   </div>
 </dialog>
+<dialog id="changes-dialog" class="dialog dialog-wide">
+  <h3>这次改了什么</h3>
+  <div id="changes-sub" class="changes-sub"></div>
+  <div id="changes-list" class="changes-list"></div>
+  <div class="dialog-actions">
+    <button id="changes-restore-all" type="button" class="ghost danger hidden">全部恢复成会话开始前的样子</button>
+    <span class="spacer"></span>
+    <button id="changes-close" type="button" class="ghost">关闭</button>
+  </div>
+</dialog>
 <div id="toasts" class="toasts"></div>
-<script src="/static/render.js?v=9"></script>
-<script src="/static/app.js?v=11"></script>
+<script src="/static/render.js?v=10"></script>
+<script src="/static/app.js?v=12"></script>
 </body>
 </html>

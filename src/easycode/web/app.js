@@ -636,8 +636,24 @@ function showWelcome() {
   $('export-btn').classList.add('hidden');
   $('stream').innerHTML = `<div class="welcome"><h1>EasyCode</h1>
     <p>给它一个文件夹和一句任务，它会自己读代码、改文件、跑命令，做完用中文向你汇报。</p>
-    <p class="welcome-hint">点左侧「＋ 新会话」开始；它工作时你随时都能打字补充要求，它做完手头这步就会照办。</p></div>`;
+    <p class="welcome-hint">点左侧「＋ 新会话」开始；它工作时你随时都能打字补充要求，它做完手头这步就会照办。</p>
+    ${welcomeExampleCardHTML()}</div>`;
   refreshSessions().catch(() => {});
+}
+
+/* ---------- 示例会话：一键导入包内真实录制（已匿名化）的会话并打开 ----------
+   没配模型也能用；按钮在静态欢迎区和重画的欢迎区都可能出现，走事件委托。 */
+async function openExampleSession() {
+  const button = $('example-btn');
+  if (button) button.disabled = true;
+  try {
+    const session = await api('/api/sessions/example', { method: 'POST', body: '{}' });
+    await refreshSessions();
+    await openSession(session.id);
+  } catch (error) {
+    toast(`打开示例会话失败：${error.message}`, 'error');
+    if (button) button.disabled = false;
+  }
 }
 
 /* ---------- 新会话对话框 ---------- */
@@ -778,6 +794,7 @@ $('scrim').onclick = closeMobileSidebar;
 
 /* ---------- 复制按钮（事件委托） ---------- */
 document.addEventListener('click', async (e) => {
+  if (e.target.closest('#example-btn')) { openExampleSession(); return; }
   const button = e.target.closest('[data-copy]');
   if (!button) return;
   const pre = button.parentElement.querySelector('pre');

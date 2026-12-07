@@ -65,10 +65,12 @@ class Store:
             ids = [r[0] for r in db.execute("SELECT id FROM tasks ORDER BY created DESC LIMIT 60")]
         return [self.get(session_id) for session_id in ids]
 
-    def event(self, session_id, kind, data):
+    def event(self, session_id, kind, data, created=None):
+        """写一条事件；created 缺省为当前时刻，示例导入传原值保留真实节奏。"""
         with self.lock, self.connect() as db:
             cursor = db.execute("INSERT INTO events(task_id,created,kind,data) VALUES(?,?,?,?)",
-                                (session_id, time.time(), kind, json.dumps(data)))
+                                (session_id, time.time() if created is None else created,
+                                 kind, json.dumps(data)))
             return cursor.lastrowid
 
     def delete(self, session_id):

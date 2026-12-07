@@ -330,6 +330,7 @@ const CHANGES_REASONS = {
   too_many_files: '工作文件夹内容太多，这次改动看不了。',
   timeout: '文件太多，没能在限定时间内整理出改动，先看不了。',
   git_error: '记录改动时出了点问题，这次改动看不了。',
+  example: '这是示例会话，没有真实文件可记，改动看不了。',
 };
 function changesReasonText(reason) {
   return CHANGES_REASONS[reason] || '这次改动没记下来，暂时看不了。';
@@ -475,6 +476,14 @@ function newSessionTools(raw, withFileTools) {
     }
   }
   return tools;
+}
+
+/* ---------- 欢迎页示例卡（纯函数）：没配模型也能先看一个真实录制的会话 ----------
+   按钮点击由 app.js 的事件委托接（静态欢迎区与重画的欢迎区共用同一份文案）。 */
+function welcomeExampleCardHTML() {
+  return `<div class="welcome-example"><b>先看个例子</b>` +
+    `<p>这是一个真实录制的会话，看看它是怎么读代码、改文件、跑命令的。</p>` +
+    `<button type="button" id="example-btn" class="primary">打开示例会话</button></div>`;
 }
 
 /* ---------- 工具块（pending → result 原位替换，由 app.js 编排） ---------- */

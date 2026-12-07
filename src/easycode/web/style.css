@@ -273,6 +273,12 @@ a.ghost { display: inline-block; }
 .welcome { margin: auto; max-width: 460px; text-align: center; color: var(--muted); }
 .welcome h1 { font-size: 26px; color: var(--ink); letter-spacing: 1px; margin: 0 0 10px; }
 .welcome-hint { font-size: 12px; }
+/* 欢迎页示例卡：没配模型也能先看一个真实会话怎么干活 */
+.welcome-example { margin: 26px auto 0; max-width: 340px; padding: 16px 18px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--soft); }
+.welcome-example b { color: var(--ink); font-size: 14px; }
+.welcome-example p { font-size: 12px; margin: 8px 0 12px; }
+.welcome-example button:disabled { opacity: .55; cursor: default; }
 .bubble { width: fit-content; max-width: 100%; padding: 10px 14px; border-radius: 12px; overflow-wrap: anywhere; }
 .bubble.user { align-self: flex-end; background: var(--user-bubble); color: var(--user-ink); border-bottom-right-radius: 4px; white-space: pre-wrap; }
 .bubble.user.queued { background: none; border: 1px dashed var(--queued-line); color: var(--accent); }

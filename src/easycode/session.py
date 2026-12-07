@@ -35,8 +35,8 @@ class SessionStore:
     def events_all(self, session_id):
         return self.store.events_all(session_id)
 
-    def event(self, session_id, kind, data):
-        return self.store.event(session_id, kind, data)
+    def event(self, session_id, kind, data, created=None):
+        return self.store.event(session_id, kind, data, created=created)
 
     # steering 三原语：排队 / 原子弹出 / 清空（取消即丢弃，插话不得复活）。
     def queue(self, session_id, text):

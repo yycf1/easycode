@@ -16,6 +16,7 @@ from easycode.settings import Settings
 from easycode.tools import ToolContext
 from easycode.tools.builtins import build_registry
 from easycode.runners import make_runner
+from easycode.doctor import check_all, overall, render
 
 import easycode.context as context
 import easycode.memory as memory
@@ -111,6 +112,15 @@ def cmd_run(args):
     return 0 if result["stop_reason"] == "completed" else 1
 
 
+def cmd_doctor(args):
+    """环境体检：打印报告；返回 overall() 作退出码（有不通就 1，提醒不算失败）。"""
+    settings = Settings()
+    workspace = Path(args.cwd).resolve() if getattr(args, "cwd", None) else None
+    items = check_all(settings, workspace=workspace)
+    print(render(items))
+    return overall(items)
+
+
 def main():
     parser = argparse.ArgumentParser(description="EasyCode — 极简编程 agent（pi 式循环 + 工具 + 沙箱 bash）")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -127,9 +137,14 @@ def main():
     run.add_argument("--command-timeout", type=int, default=60, help="单条命令默认秒数")
     serve = commands.add_parser("serve", help="启动 web 工作台")
     serve.add_argument("--port", type=int, default=8767)
+    doctor_cmd = commands.add_parser(
+        "doctor", help="环境体检：Python、Git、shell、Docker、模型、数据目录，哪里没就绪、怎么修一次说清")
+    doctor_cmd.add_argument("--cwd", default=None, help="顺带检查这个工作目录（在不在、是不是 git 仓库；默认跳过）")
     args = parser.parse_args()
     if args.command == "run":
         sys.exit(cmd_run(args))
+    if args.command == "doctor":
+        sys.exit(cmd_doctor(args))
     import uvicorn
     from easycode.api import create_app
     uvicorn.run(create_app(Settings()), host="127.0.0.1", port=args.port)

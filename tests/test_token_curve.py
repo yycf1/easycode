@@ -54,6 +54,24 @@ def test_cli_writes_csv_and_reports_curve(tmp_path, monkeypatch, capsys):
     assert "首轮上下文 180000" in printed and "累计折叠 7 步" in printed
 
 
+def test_load_rows_reads_all_events_beyond_single_page(tmp_path):
+    """D7：1200 条事件（600 轮）必须全部进曲线——此前只看前 500 条会丢一半轮次。"""
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    store.create("s1", {"title": "长流", "task": "600 轮"})
+    for index in range(1, 601):
+        store.event("s1", "context_stats", {"round": index, "chars": 1000 * index,
+                                            "tokens_est": 400 * index, "seq": index})
+        store.event("s1", "usage", {"prompt": 10 * index, "completion": index,
+                                    "cached": 0, "cost": None, "calls": index})
+    assert len(store.events_all("s1")) == 1200
+
+    rows = token_curve.load_rows(store, "s1")
+    assert [row["round"] for row in rows] == list(range(1, 601))
+    assert rows[-1]["context_chars"] == 600000          # 第 600 轮的上下文大小
+    assert rows[-1]["cumulative_prompt"] == 6000        # 累计值一路差分到末轮
+    assert rows[0]["prompt_tokens_delta"] == rows[-1]["prompt_tokens_delta"] == 10
+
+
 def test_list_mode_and_empty_session(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("EASYCODE_DATA_DIR", str(tmp_path / "data"))
     store = SessionStore(tmp_path / "data" / "sessions.sqlite3")

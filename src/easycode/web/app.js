@@ -13,9 +13,9 @@ const state = {
   usageList: [], stepCount: 0, sessionFilter: '', approvals: {},
 };
 
-const TERMINAL = new Set(['completed', 'error', 'cancelled', 'max_steps', 'max_cost', 'max_seconds', 'interrupted']);
+const TERMINAL = new Set(['completed', 'error', 'cancelled', 'max_steps', 'max_cost', 'max_seconds', 'interrupted', 'empty_response']);
 const STATUS_LABEL = { queued: '排队中', running: '进行中', waiting_approval: '等待确认', completed: '已完成', error: '出错', cancelled: '已停止',
-  max_steps: '达到步数上限', max_cost: '达到花费上限', max_seconds: '超时自动停止', interrupted: '已中断' };
+  max_steps: '达到步数上限', max_cost: '达到花费上限', max_seconds: '超时自动停止', interrupted: '已中断', empty_response: '没有收到回复' };
 
 /* ---------- 基础 ---------- */
 async function api(path, options = {}) {
@@ -214,7 +214,7 @@ function resolveApproval(data) {
   node.classList.add('resolved');
   node.querySelector('.ap-actions').remove();
   const note = node.querySelector('.ap-note');
-  note.textContent = label + '（结果已回喂给 agent，它会据此决定下一步）';
+  note.textContent = label + '（结果已经告诉它了，它会据此决定下一步）';
   note.className = 'ap-note resolved';
   delete state.approvals[data.request_id];
 }
@@ -241,7 +241,7 @@ function renderUsage(usage) {
   if (!usage) return;
   const hitRate = usage.prompt ? Math.round((usage.cached || 0) / usage.prompt * 100) : 0;
   const cost = usage.cost != null ? ` · ¥${Number(usage.cost).toFixed(4)}` : '';
-  $('usage').textContent = `${usage.calls || 0} 次调用 · ${usage.prompt || 0}+${usage.completion || 0} tok` +
+  $('usage').textContent = `${usage.calls || 0} 次调用 · 输入 ${usage.prompt || 0} / 输出 ${usage.completion || 0}` +
     (usage.cached ? `（缓存 ${hitRate}%）` : '') + cost;
 }
 function renderTopbar(session) {
@@ -256,7 +256,7 @@ function openUsageDialog() {
   const cell = (label, value) => `<div class="usage-cell"><b>${escape(value)}</b><span>${escape(label)}</span></div>`;
   $('usage-summary').innerHTML =
     cell('调用次数', String(last.calls || 0)) +
-    cell('Token 用量（输入+输出）', `${last.prompt || 0} + ${last.completion || 0}`) +
+    cell('累计消耗（输入 + 输出）', `${last.prompt || 0} + ${last.completion || 0}`) +
     cell('缓存命中率', `${hitRate}%`) +
     cell('花费', last.cost != null ? `¥${Number(last.cost).toFixed(4)}` : '未计价');
   const maxSteps = state.session && state.session.limits ? state.session.limits.max_steps : null;
@@ -266,7 +266,7 @@ function openUsageDialog() {
   if (!list.length) {
     $('usage-rows').innerHTML = '<div class="usage-empty">还没有用量事件。</div>';
   } else {
-    let rows = '<table class="usage-table"><thead><tr><th>轮次</th><th>prompt tok</th><th>completion tok</th><th>缓存</th><th>成本</th></tr></thead><tbody>';
+    let rows = '<table class="usage-table"><thead><tr><th>轮次</th><th>输入</th><th>输出</th><th>缓存</th><th>成本</th></tr></thead><tbody>';
     let prev = { prompt: 0, completion: 0, cached: 0, cost: 0 };
     list.forEach((u, i) => {
       const dp = (u.prompt || 0) - prev.prompt;
@@ -308,9 +308,12 @@ function appendEvent(kind, data) {
   if (kind === 'approval_request') { appendApproval(data); return; }
   if (kind === 'approval_result') { resolveApproval(data); return; }
   if (kind === 'context_compact') {
-    const levels = (data.levels || []).join('+') || '分层';
-    addNode(`<span class="meta-chip">上下文压缩 ${levels}：省 ${data.freed_chars || 0} 字符` +
-      (data.folded_steps ? `，折叠 ${data.folded_steps} 步` : '') + '</span>', 'event meta-line');
+    addNode(`<span class="meta-chip">早前的过程收起来了，省出 ${data.freed_chars || 0} 字` +
+      (data.folded_steps ? `，整理了 ${data.folded_steps} 步` : '') + '</span>', 'event meta-line');
+    return;
+  }
+  if (kind === 'wrap_up') {
+    addNode('<span class="meta-chip">它到了上限，先交代一下进度</span>', 'event meta-line');
     return;
   }
   if (kind === 'memory_recalled') {
@@ -323,7 +326,7 @@ function appendEvent(kind, data) {
     return;
   }
   if (kind === 'diff_summary' && (data.denied || []).length) {
-    addNode(`<b>有 ${data.denied.length} 处写入被策略拦下</b><div>${escape(data.denied.join('、'))}</div>`, 'event error-card');
+    addNode(`<b>有 ${data.denied.length} 处写入没被允许</b><div>${escape(data.denied.join('、'))}</div>`, 'event error-card');
     return;
   }
   if (kind === 'interrupted') {
@@ -376,6 +379,24 @@ function openStream(sessionId, after) {
 }
 
 /* ---------- 会话打开 ---------- */
+// 按页把历史记录读全：上一页满 500 条就继续往后要，不足一页即读完了。
+// 页数上限是防御性的，正常会话到不了，只为防意外死循环。
+// fetchPage 仅测试注入用，页面里走统一的 api()。
+async function loadAllEvents(sessionId, fetchPage) {
+  const PAGE_SIZE = 500;  // 与后端单页上限一致
+  const PAGE_LIMIT = 400;
+  const page = fetchPage || ((id, after) => api(`/api/sessions/${id}/events?after=${after}`));
+  const events = [];
+  let after = 0;
+  for (let count = 0; count < PAGE_LIMIT; count += 1) {
+    const batch = await page(sessionId, after);
+    if (!Array.isArray(batch) || !batch.length) break;
+    for (const item of batch) events.push(item);
+    if (batch.length < PAGE_SIZE) break;
+    after = batch[batch.length - 1].id;
+  }
+  return events;
+}
 async function openSession(sessionId) {
   const session = await api(`/api/sessions/${sessionId}`).catch(() => null);
   if (!session) { await refreshSessions(); return; }
@@ -398,7 +419,7 @@ async function openSession(sessionId) {
   renderUsage({ calls: session.calls, prompt: (session.tokens || {}).prompt,
     completion: (session.tokens || {}).completion, cached: session.cached_tokens, cost: session.cost });
   addNode(escape(session.task || session.title || ''), 'bubble user');
-  const events = await api(`/api/sessions/${sessionId}/events`);
+  const events = await loadAllEvents(sessionId);
   for (const event of events) {
     if (event.kind === 'usage') { state.usageList.push(event.data); renderUsage(event.data); continue; }
     if (event.kind === 'message_delta') continue;  // 回放跳过增量，直接看定稿

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -34,6 +35,7 @@ class Registry:
         self._tools: dict[str, Tool] = {}
         self._last_signature = None
         self._repeat_count = 0
+        self._recent: deque = deque(maxlen=12)   # 最近 12 次真实执行的 (signature, output)
 
     def register(self, tool: Tool):
         self._tools[tool.name] = tool
@@ -50,8 +52,11 @@ class Registry:
     def dispatch(self, call, ctx):
         """永不抛异常：坏调用变成模型可自纠的工具结果反馈（pi-agent-core 的校验职责）。
 
-        连续相同的调用（中间无其他动作）达 5 次会被护栏拦下——这是重复调用守卫，
-        中间插入任何其他动作都会重新计数。
+        两道重复调用护栏：
+        - 连续相同的调用（中间无其他动作）达 5 次直接拦下，中间插入任何其他动作
+          都会重新计数；
+        - 最近 12 次执行里，同一个调用第 3 次拿到完全相同的结果才拦——结果不同
+          （比如文件被改过）就照常执行，所以它不会误伤"读同一个文件"的正常翻页。
         """
         fn = (call or {}).get("function") or {}
         name = fn.get("name", "")
@@ -80,10 +85,17 @@ class Registry:
                     "details": {"error": "repeated_call"}}
         try:
             output, details = tool.run(args, ctx)
+            ok = True
         except Exception as error:  # 工具失败是反馈不是崩溃
+            output, details, ok = (f"工具执行出错：{error}")[:4000], {}, False
+        self._recent.append((signature, output))
+        identical = sum(1 for sig, text in self._recent if sig == signature and text == output)
+        if identical >= 3:  # 本次是最近 12 次里第 3 次拿到完全相同的结果
             return {"name": name, "arguments": args, "ok": False,
-                    "output": (f"工具执行出错：{error}")[:4000], "details": {}}
-        return {"name": name, "arguments": args, "ok": True, "output": _clip(output), "details": details}
+                    "output": "同样的调用已经第 3 次拿到完全相同的结果；请换一种做法"
+                              "（改命令、写脚本文件再运行、调整参数或换个工具），不要原样重试。",
+                    "details": {"error": "repeated_call"}}
+        return {"name": name, "arguments": args, "ok": ok, "output": _clip(output), "details": details}
 
 
 def _clip(text, cap=12000):

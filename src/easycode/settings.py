@@ -49,11 +49,19 @@ class Settings:
 
     @property
     def context_budget(self):
-        """上下文预算（估算 token），超过就折叠历史步（P1 的 L3）。"""
+        """上下文预算（估算 token），超过就触发分层压缩。"""
         try:
             return max(2000, int(os.getenv("EASYCODE_CONTEXT_BUDGET", "16000")))
         except ValueError:
             return 16000
+
+    @property
+    def max_tokens(self):
+        """模型单次输出的 token 上限（EASYCODE_MAX_TOKENS；非法回退 8192，下限 1024）。"""
+        try:
+            return max(1024, int(os.getenv("EASYCODE_MAX_TOKENS", "8192")))
+        except ValueError:
+            return 8192
 
     def public(self):
         import shutil

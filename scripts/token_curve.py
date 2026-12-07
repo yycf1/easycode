@@ -46,7 +46,7 @@ def load_rows(store: SessionStore, session_id: str) -> list[dict]:
     previous_prompt = previous_completion = 0
     usage_seen = 0
     current_round = 1
-    for event in store.events(session_id):
+    for event in store.events_all(session_id):
         data = event["data"]
         if event["kind"] == "context_stats":
             current_round = int(data.get("round") or current_round)

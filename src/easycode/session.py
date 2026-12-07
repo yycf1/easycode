@@ -32,6 +32,9 @@ class SessionStore:
     def events(self, session_id, after=0):
         return self.store.events(session_id, after)
 
+    def events_all(self, session_id):
+        return self.store.events_all(session_id)
+
     def event(self, session_id, kind, data):
         return self.store.event(session_id, kind, data)
 

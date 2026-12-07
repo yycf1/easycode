@@ -2,6 +2,7 @@
 
 红线两条：折叠只按整步进行（工具消息与 tool_calls 必须同生同死），以及每次压缩
 结果都要过 assert_protocol_valid——坏协议发给模型就是 400，省下的 token 毫无意义。
+预算是唯一触发条件：预算内什么都不做；超预算才逐层压，且最新一步永不压。
 """
 import json
 
@@ -48,10 +49,11 @@ def test_l2_squeezes_multi_tool_turn_with_exit_summary():
                                  "function": {"name": "read", "arguments": "{}"}} for i in range(3)]}]
     messages += [{"role": "tool", "tool_call_id": f"c{i}",
                   "content": f"exit {i}\n" + "z" * 3000} for i in range(3)]
-    compacted, stats = compact(messages, budget=10 ** 6, keep_recent_turns=3)
+    messages += make_step(9, "x" * 50)  # 再补一步，让并行读的轮次成为"旧步"（最新一步不压）
+    compacted, stats = compact(messages, budget=2000, keep_recent_turns=3)
     tools = [message for message in compacted if message["role"] == "tool"]
     assert "L2" in stats["levels"]
-    assert all(len(message["content"]) <= 460 for message in tools)
+    assert all(len(message["content"]) <= 700 for message in tools[:-1])
     assert tools[0]["content"].startswith("[本轮 3 个工具：")
     assert "exit 0" in tools[0]["content"] and "exit 2" in tools[0]["content"]  # 退出码汇总
     assert_protocol_valid(compacted)
@@ -60,8 +62,8 @@ def test_l2_squeezes_multi_tool_turn_with_exit_summary():
 def test_l3_folds_whole_steps_and_keeps_recent():
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "长任务"}]
     for index in range(8):
-        messages += make_step(index, f"exit 0\n结果 {index}")
-    folded, stats = compact(messages, budget=10 ** 9, keep_recent_turns=3)
+        messages += make_step(index, f"exit 0\n结果 {index}\n" + "x" * 1000)
+    folded, stats = compact(messages, budget=1500, keep_recent_turns=3)
     assert stats["folded_steps"] == 5 and "L3" in stats["levels"]
     assert_protocol_valid(folded)
     # 系统提示与用户任务永不折叠
@@ -73,7 +75,7 @@ def test_l3_folds_whole_steps_and_keeps_recent():
     assert summary["content"].startswith("（历史已折叠") and "步骤1" in summary["content"]
     # 最近 3 步原样保留（含工具结果原文）
     kept_tools = [message["content"] for message in folded if message["role"] == "tool"]
-    assert kept_tools == [f"exit 0\n结果 {index}" for index in (5, 6, 7)]
+    assert kept_tools == [f"exit 0\n结果 {index}\n" + "x" * 1000 for index in (5, 6, 7)]
 
 
 def test_protocol_validator_catches_the_two_ways_to_break_it():
@@ -161,12 +163,166 @@ def test_loop_applies_compactor_and_reports_events(tmp_path):
     agent_loop(messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "t"}],
                client=client, tools=echo_registry(),
                ctx=ToolContext(workspace=tmp_path), on_event=lambda kind, data: events.append((kind, data)),
-               compactor=lambda messages: compact(messages, budget=8000, keep_recent_turns=1))
+               compactor=lambda messages: compact(messages, budget=2000, keep_recent_turns=1))
     kinds = [kind for kind, _ in events]
     assert "context_stats" in kinds and "context_compact" in kinds
     compacts = [data for kind, data in events if kind == "context_compact"]
-    assert compacts and compacts[-1]["folded_steps"] > 0
+    assert any(data["folded_steps"] > 0 for data in compacts)
+    # context_stats 带折算比例与真实用量（这个脚本客户端没有真实用量 → None）
+    stats_events = [data for kind, data in events if kind == "context_stats"]
+    assert stats_events[0]["chars_per_token"] == 2.5
+    assert stats_events[0]["real_prompt_tokens"] is None
     # 后续模型调用看到的是压缩后的上下文（折叠摘要出现在提示里）
     last_prompt = "\n".join(str(message.get("content") or "") for message in client.seen[-1])
     assert "（历史已折叠" in last_prompt
     assert_protocol_valid(client.seen[-1])
+
+
+# ---- 批次 1：预算触发 / 最新一步不压 / 摘要带参数 / 真实用量折算（A1–A8） ----
+
+def leads():
+    """每次调用返回新的开头两条（system + user）；返回新列表，防测试间串扰。"""
+    return [{"role": "system", "content": "s"}, {"role": "user", "content": "任务"}]
+
+
+def read_step(index, path="src/app.py", offset=1, limit=200, output="ok"):
+    return [
+        {"role": "assistant", "content": f"第{index}步", "tool_calls": [
+            {"id": f"c{index}", "type": "function",
+             "function": {"name": "read", "arguments": json.dumps(
+                 {"path": path, "offset": offset, "limit": limit})}}]},
+        {"role": "tool", "tool_call_id": f"c{index}", "content": output},
+    ]
+
+
+def test_a1_within_budget_first_read_is_whole():
+    """A1：预算内，150 行约 12.5KB 的 read 结果第一次就完整可见。"""
+    text = long_output(lines=150, size=80)          # ≈ 13.3K 字符 ≈ 5.3K 估算 token
+    assert 12000 <= len(text) <= 14000
+    messages = leads() + read_step(0, output=text)
+    compacted, stats = compact(messages, budget=16000)
+    assert stats["levels"] == []
+    assert stats["folded_steps"] == 0
+    tool = next(message for message in compacted if message["role"] == "tool")
+    assert tool["content"] == text                  # 一行没动、一字没截
+    assert char_count(compacted) == char_count(messages)
+
+
+def test_a2_seven_small_steps_within_budget_not_folded():
+    """A2：预算内，7 步、每步 300 字符不折叠，步数不再是触发条件。"""
+    messages = leads()
+    for index in range(7):
+        messages += make_step(index, "x" * 300)
+    compacted, stats = compact(messages, budget=16000, keep_recent_turns=3)
+    assert stats["levels"] == []
+    assert stats["folded_steps"] == 0
+    assert char_count(compacted) == char_count(messages)
+
+
+def test_a3_parallel_reads_within_budget_kept_whole():
+    """A3：预算内，一轮并行读 3 个文件（各约 1500 字符）原样保留。"""
+    outputs = ["exit 0\n" + chr(ord("a") + index) * 1500 for index in range(3)]
+    messages = leads() + [
+        {"role": "assistant", "content": "并行读三个", "tool_calls": [
+            {"id": f"c{i}", "type": "function",
+             "function": {"name": "read", "arguments": json.dumps({"path": f"f{i}.txt"})}}
+            for i in range(3)]}]
+    messages += [{"role": "tool", "tool_call_id": f"c{i}", "content": outputs[i]}
+                 for i in range(3)]
+    compacted, stats = compact(messages, budget=16000)
+    assert stats["levels"] == []
+    tools = [message["content"] for message in compacted if message["role"] == "tool"]
+    assert tools == outputs
+
+
+def test_a4_thirty_steps_over_budget_stays_bounded():
+    """A4：30 步 × 约 6KB、预算 16000：整体压一次仍有界，协议自检通过。"""
+    messages = leads()
+    for index in range(30):
+        messages += make_step(index, long_output(lines=120, size=48))
+    assert char_count(messages) > 150000
+    compacted, stats = compact(messages, budget=16000)
+    assert stats["levels"], "超预算必须实际压缩"
+    assert char_count(compacted) < 40000
+    assert estimate_tokens(compacted) < 20000
+    assert_protocol_valid(compacted)
+
+
+def test_a5_budget_8000_yields_clearly_less_than_32000():
+    """A5：同一份 30 步输入，预算 8000 的结果明显小于预算 32000。"""
+    messages = leads()
+    for index in range(30):
+        messages += make_step(index, long_output(lines=120, size=48))
+    small, _ = compact(messages, budget=8000)
+    large, _ = compact(messages, budget=32000)
+    assert char_count(small) < char_count(large) / 1.5
+    assert estimate_tokens(small) < estimate_tokens(large)
+
+
+def test_a6_over_budget_latest_step_result_is_never_compressed():
+    """A6：超预算时，最新一步的工具结果原样保留。"""
+    latest = long_output(lines=120, size=48)
+    messages = leads()
+    for index in range(8):
+        messages += make_step(index, latest if index == 7 else long_output(lines=100, size=48))
+    compacted, stats = compact(messages, budget=16000)
+    assert "L1" in stats["levels"]                  # 确实超预算压过了
+    last_tool = next(message for message in reversed(compacted) if message["role"] == "tool")
+    assert last_tool["content"] == latest           # 最新一步一字未动
+
+
+def test_a7_fold_summary_carries_paths_and_incrementing_numbers():
+    """A7：折叠摘要带路径与命令，步骤编号跨多次折叠递增。"""
+    messages = leads()
+    messages += read_step(0, output="文件内容")                    # read src/app.py (1-200)
+    messages += make_step(1, "测试全过")                           # bash run 1
+    grep_step = [
+        {"role": "assistant", "content": "找一下", "tool_calls": [
+            {"id": "cg", "type": "function",
+             "function": {"name": "grep", "arguments": json.dumps({"pattern": "TODO"})}}]},
+        {"role": "tool", "tool_call_id": "cg", "content": "没有命中"}]
+    messages += grep_step
+    messages += read_step(3, path="docs/说明.md", offset=201, limit=100, output="更多内容")
+    messages += make_step(4, "收尾")
+    folded, count = fold_history(messages, keep_recent_turns=1)
+    assert count == 4
+    summary = next(message["content"] for message in folded
+                   if message["role"] == "assistant" and message["content"].startswith("（历史已折叠"))
+    assert "read src/app.py (1-200)" in summary
+    assert "bash run 1" in summary
+    assert "grep TODO" in summary
+    assert "read docs/说明.md (201-300)" in summary
+    for number in (1, 2, 3, 4):
+        assert f"步骤{number}" in summary
+    # 第二次折叠：编号从上一份摘要的最后一个编号往后数
+    more = read_step(5, path="next.py", output="新一步")
+    folded2, count2 = fold_history(folded + [m for m in more], keep_recent_turns=1)
+    assert count2 == 1
+    summary2 = next(message["content"] for message in folded2
+                    if message["role"] == "assistant" and message["content"].startswith("（历史已折叠"))
+    assert "步骤5" in summary2 and "read docs/说明.md (201-300)" in summary2
+    assert "步骤1" in summary2  # 旧摘要的行原样并入
+    kept_tool = next(message["content"] for message in folded2 if message["role"] == "tool")
+    assert kept_tool == "新一步"  # 最新一步仍然保留
+
+
+def test_a8_observed_usage_drives_the_ratio():
+    """A8：observed 的 c/p（限 1.0–6.0）作为折算比例；没传或无效时用 2.5。"""
+    messages = leads() + make_step(0, "x" * 2500)   # ≈ 2590 字符
+    _, stats = compact(messages, budget=1, observed={"prompt_tokens": 1000, "chars": 2000})
+    assert stats["chars_per_token"] == 2.0
+    assert stats["real_prompt_tokens"] == 1000
+    _, stats = compact(messages, budget=1, observed={"prompt_tokens": 100, "chars": 1000})
+    assert stats["chars_per_token"] == 6.0          # 上限
+    _, stats = compact(messages, budget=1, observed={"prompt_tokens": 1000, "chars": 500})
+    assert stats["chars_per_token"] == 1.0          # 下限
+    for observed in (None, {}, {"prompt_tokens": 0, "chars": 100}, {"prompt_tokens": 100},
+                     {"prompt_tokens": -5, "chars": 100}):
+        _, stats = compact(messages, budget=1, observed=observed)
+        assert stats["chars_per_token"] == 2.5 and stats["real_prompt_tokens"] is None
+    # 比例真的参与预算判断：同一份输入，ratio 6.0 时预算内不动，2.5 时超预算、L1 真的压短
+    big = leads() + make_step(1, "x" * 5000) + make_step(2, "y" * 500)
+    untouched, stats_ok = compact(big, budget=1000, observed={"prompt_tokens": 100, "chars": 600})
+    assert stats_ok["levels"] == [] and char_count(untouched) == char_count(big)
+    squeezed, stats_cut = compact(big, budget=1000)
+    assert "L1" in stats_cut["levels"] and char_count(squeezed) < char_count(big)

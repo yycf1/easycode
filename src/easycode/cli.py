@@ -23,6 +23,15 @@ import easycode.memory as memory
 SESSION_STATUS = {"completed": "completed", "provider_error": "error"}
 
 
+def _observed(client):
+    """上次模型调用的真实用量，供压缩预算折算；脚本客户端没有就返回 None（退回 2.5 估算）。"""
+    tokens = getattr(client, "last_prompt_tokens", None)
+    chars = getattr(client, "last_prompt_chars", None)
+    if tokens is None or chars is None:
+        return None
+    return {"prompt_tokens": tokens, "chars": chars}
+
+
 def terminal_approver(kind, detail):
     """CLI 的确认通道：有终端就问一句，没终端就按拒绝（危险命令绝不静默执行）。"""
     if not sys.stdin.isatty():
@@ -88,7 +97,8 @@ def cmd_run(args):
 
     if not settings.model_ready:
         raise SystemExit("未配置模型：请在 .env 设置 EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY。")
-    client = ChatCompletionsClient(model=settings.model, base_url=settings.base_url, api_key=settings.api_key)
+    client = ChatCompletionsClient(model=settings.model, base_url=settings.base_url,
+                                   api_key=settings.api_key, max_tokens=settings.max_tokens)
     memories = memory.MemoryStore(settings.data_dir / "memory").recall(workspace, args.task) \
         if settings.memory_enabled else []
     messages = [{"role": "system", "content": system_prompt(workspace, args.backend, memories)},
@@ -100,7 +110,10 @@ def cmd_run(args):
                             steer_source=lambda: store.take_queued(session_id),
                             max_steps=args.max_steps, max_cost=args.max_cost,
                             max_seconds=args.max_seconds,
-                            compactor=lambda items: context.compact(items, budget=settings.context_budget))
+                            compactor=lambda items: context.compact(
+                                items, budget=settings.context_budget, observed=_observed(client)),
+                            emergency_fold=lambda items: context.fold_history(items,
+                                                                              keep_recent_turns=1))
     finally:
         stop = result["stop_reason"] if result else "error"
         store.update(session_id, status=SESSION_STATUS.get(stop, stop),

@@ -55,6 +55,24 @@ def test_crud_and_delete(tmp_path):
     assert store.delete("s1") is False
 
 
+def test_events_all_reads_everything_beyond_single_page(tmp_path):
+    """events() 单页 500 条不变；events_all() 按游标翻页读全且顺序正确。"""
+    store = Store(tmp_path / "sessions.sqlite3")
+    store.create("s1", {"title": "长流"})
+    for index in range(1200):
+        store.event("s1", "probe", {"index": index})
+
+    assert len(store.events("s1")) == 500                       # 单页语义不变
+    assert [e["id"] for e in store.events("s1", after=500)] == list(range(501, 1001))
+    assert [e["id"] for e in store.events("s1", after=1000)] == list(range(1001, 1201))
+
+    everything = store.events_all("s1")
+    assert len(everything) == 1200
+    assert [e["id"] for e in everything] == list(range(1, 1201))
+    assert [e["data"]["index"] for e in everything] == list(range(1200))  # 顺序正确
+    assert store.events_all("missing") == []
+
+
 def test_steering_queue_primitives(tmp_path):
     store = Store(tmp_path / "sessions.sqlite3")
     store.create("s1", {"status": "running"})

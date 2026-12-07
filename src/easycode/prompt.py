@@ -18,6 +18,9 @@ write 只用于新建或整体重写；bash 运行命令查看与验证（非零
 
 SHELL_HINT_LOCAL_NT = ("注意：bash 使用 Windows cmd 语法；工作目录已经是目标目录，无需 cd。"
                        "含引号的 python -c 很容易因转义失败，优先用 write 写临时脚本文件再用 python 运行。")
+SHELL_HINT_LOCAL_GITBASH = ("注意：bash 使用 POSIX shell 语法（Git Bash）；工作目录已经是目标目录，无需 cd；"
+                            "Windows 路径（如 C:/path/to）原样可用。含引号的 python -c 容易因转义失败，"
+                            "优先用 write 写临时脚本文件再用 python 运行。")
 SHELL_HINT_LOCAL_POSIX = "注意：bash 使用 POSIX shell 语法；工作目录已经是目标目录，无需 cd。"
 SHELL_HINT_DOCKER = "注意：bash 是一次性加固容器内的 Linux sh（断网、非 root），工作目录挂载在 /workspace。"
 
@@ -29,7 +32,10 @@ def shell_hint(backend=None) -> str:
     if backend == "docker":
         return SHELL_HINT_DOCKER
     if backend == "local":
-        return SHELL_HINT_LOCAL_NT if os.name == "nt" else SHELL_HINT_LOCAL_POSIX
+        if os.name != "nt":
+            return SHELL_HINT_LOCAL_POSIX
+        from easycode import runners  # 延迟导入；local_shell 带进程内缓存，这里不重复探测
+        return SHELL_HINT_LOCAL_GITBASH if runners.local_shell() else SHELL_HINT_LOCAL_NT
     return ""
 
 

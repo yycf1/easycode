@@ -203,14 +203,20 @@ def test_a14_window_slides_after_twelve_other_calls(tmp_path):
     assert registry.dispatch(same, ctx)["ok"]            # 旧的同结果历史已滑出窗口
 
 
-def test_system_prompt_includes_shell_hint_by_backend(tmp_path):
+def test_system_prompt_includes_shell_hint_by_backend(tmp_path, monkeypatch):
+    """本地提示跟随实际解析到的 shell；用 monkeypatch 固定解析结果，不依赖本机是否装了 Git。"""
     import os
+    from easycode import runners
     from easycode.prompt import system_prompt, shell_hint
-    local = system_prompt(tmp_path, "local")
     docker = system_prompt(tmp_path, "docker")
-    if os.name == "nt":
-        assert "cmd" in local and "无需 cd" in local
-    else:
-        assert "POSIX" in local
     assert "/workspace" in docker and "加固容器" in docker
     assert shell_hint(None) == ""  # 未指定后端不给提示
+    if os.name != "nt":
+        assert "POSIX" in system_prompt(tmp_path, "local")
+        return
+    monkeypatch.setattr(runners, "local_shell", lambda: "C:/Git/bin/bash.exe")
+    local_bash = system_prompt(tmp_path, "local")
+    assert "Git Bash" in local_bash and "POSIX" in local_bash
+    monkeypatch.setattr(runners, "local_shell", lambda: None)
+    local = system_prompt(tmp_path, "local")
+    assert "cmd" in local and "无需 cd" in local

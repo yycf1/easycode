@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from easycode.runners import DockerRunner, ExecutionUnavailable, LocalRunner, process
+from easycode.runners import DockerRunner, ExecutionUnavailable, LocalRunner, default_image, process
 
 
 def test_local_execution_requires_opt_in():
@@ -23,7 +23,9 @@ def test_local_run_command_executes_and_captures(tmp_path):
     result = runner.run_command(tmp_path, "echo local-ok", 30)
     assert result["exit_code"] == 0 and "local-ok" in result["stdout"]
     assert result["isolation"] == "trusted_local_only"
-    failed = runner.run_command(tmp_path, "exit 3" if os.name != "nt" else "cmd /c exit 3", 30)
+    assert result["shell"] in {"bash", "cmd", "sh"}
+    # exit 是 cmd / bash / sh 三种 shell 共有的内建命令，写法与实际后端无关
+    failed = runner.run_command(tmp_path, "exit 3", 30)
     assert failed["exit_code"] != 0
 
 
@@ -58,18 +60,36 @@ def test_process_limits_output_even_when_program_exits_quickly(tmp_path):
     assert len(result["stdout"]) <= 12000
 
 
-DOCKER_BIN = shutil.which("docker") or r"C:\Users\86166\AppData\Local\Programs\DockerDesktop\resources\bin\docker.exe"
+def _docker_bin():
+    """Docker 可执行文件：PATH 优先，Windows 再试标准安装位置；都没有返回 None（容器用例跳过）。"""
+    found = shutil.which("docker")
+    if found:
+        return found
+    if os.name == "nt":
+        candidates = [
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Programs\DockerDesktop\resources\bin\docker.exe"),
+            r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
+        ]
+        for candidate in candidates:
+            if candidate.strip() and os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+DOCKER_BIN = _docker_bin()
 
 
 def _docker_ready():
+    if not DOCKER_BIN:
+        return False
     try:
         probe = subprocess.run([DOCKER_BIN, "info", "--format", "{{.ServerVersion}}"],
                                capture_output=True, timeout=20)
         if probe.returncode != 0:
             return False
-        # 容器用例依赖 easycode-python:latest（运行参数是 --pull never，不会现拉镜像）；
+        # 容器用例依赖默认镜像（运行参数是 --pull never，不会现拉镜像）；
         # 引擎可用但镜像没构建（如 CI 的普通 tests 作业）时同样跳过。
-        image = subprocess.run([DOCKER_BIN, "image", "inspect", "easycode-python:latest"],
+        image = subprocess.run([DOCKER_BIN, "image", "inspect", default_image()],
                                capture_output=True, timeout=20)
         return image.returncode == 0
     except (OSError, subprocess.TimeoutExpired):

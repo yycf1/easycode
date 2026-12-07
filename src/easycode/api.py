@@ -201,7 +201,7 @@ def create_app(settings=None):
         if session is None:
             raise HTTPException(404, "会话不存在。")
         lines = [json.dumps({"kind": "session", "data": session}, ensure_ascii=False)]
-        for event in service.store.events(session_id):
+        for event in service.store.events_all(session_id):
             lines.append(json.dumps({"kind": event["kind"], "created": event["created"],
                                      "data": event["data"]}, ensure_ascii=False))
         return Response("\n".join(lines) + "\n", media_type="application/x-ndjson",

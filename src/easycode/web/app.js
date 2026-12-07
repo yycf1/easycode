@@ -379,6 +379,24 @@ function openStream(sessionId, after) {
 }
 
 /* ---------- 会话打开 ---------- */
+// 按页把历史记录读全：上一页满 500 条就继续往后要，不足一页即读完了。
+// 页数上限是防御性的，正常会话到不了，只为防意外死循环。
+// fetchPage 仅测试注入用，页面里走统一的 api()。
+async function loadAllEvents(sessionId, fetchPage) {
+  const PAGE_SIZE = 500;  // 与后端单页上限一致
+  const PAGE_LIMIT = 400;
+  const page = fetchPage || ((id, after) => api(`/api/sessions/${id}/events?after=${after}`));
+  const events = [];
+  let after = 0;
+  for (let count = 0; count < PAGE_LIMIT; count += 1) {
+    const batch = await page(sessionId, after);
+    if (!Array.isArray(batch) || !batch.length) break;
+    for (const item of batch) events.push(item);
+    if (batch.length < PAGE_SIZE) break;
+    after = batch[batch.length - 1].id;
+  }
+  return events;
+}
 async function openSession(sessionId) {
   const session = await api(`/api/sessions/${sessionId}`).catch(() => null);
   if (!session) { await refreshSessions(); return; }
@@ -401,7 +419,7 @@ async function openSession(sessionId) {
   renderUsage({ calls: session.calls, prompt: (session.tokens || {}).prompt,
     completion: (session.tokens || {}).completion, cached: session.cached_tokens, cost: session.cost });
   addNode(escape(session.task || session.title || ''), 'bubble user');
-  const events = await api(`/api/sessions/${sessionId}/events`);
+  const events = await loadAllEvents(sessionId);
   for (const event of events) {
     if (event.kind === 'usage') { state.usageList.push(event.data); renderUsage(event.data); continue; }
     if (event.kind === 'message_delta') continue;  // 回放跳过增量，直接看定稿

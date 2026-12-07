@@ -17,10 +17,33 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from easycode.changes import ChangeTrackingError
 from easycode.service import TERMINAL_STATUS, SessionService
 from easycode.settings import Settings
 
 WEB_DIR = Path(__file__).parent / "web"
+
+CHANGES_TEXT_LIMIT = 200_000    # 单侧文件文本的字符上限，超出截断并置 *_truncated
+CHANGES_PATCH_LIMIT = 400_000   # 补丁文本的字符上限
+
+
+def _read_side(tracker, tree, path):
+    """读快照 tree 里某路径的一侧内容：(binary, text, truncated)。
+
+    路径在该侧不存在（会话新建/删除）→ (False, None, False)，不算二进制；
+    含 NUL 字节或解不出 UTF-8 视为二进制，文本给 None。
+    """
+    raw = tracker.file_bytes(tree, path)
+    if raw is None:
+        return False, None, False
+    if b"\x00" in raw:
+        return True, None, False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True, None, False
+    truncated = len(text) > CHANGES_TEXT_LIMIT
+    return False, (text[:CHANGES_TEXT_LIMIT] if truncated else text), truncated
 
 
 class StartBody(BaseModel):
@@ -67,6 +90,13 @@ class RenameBody(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class RestoreBody(BaseModel):
+    """还原改动：{"paths": [...]} 指定路径，或 {"all": true} 全部还原。"""
+    model_config = ConfigDict(extra="forbid")
+    paths: list[str] = Field(default_factory=list, max_length=2000)
+    all: bool = False
+
+
 def create_app(settings=None):
     settings = settings or Settings()
     service = SessionService(settings)
@@ -110,8 +140,7 @@ def create_app(settings=None):
 
     @app.delete("/api/sessions/{session_id}")
     def session_delete(session_id: str):
-        service.cancel(session_id)
-        if not service.store.delete(session_id):
+        if not service.delete_session(session_id):
             raise HTTPException(404, "会话不存在。")
         return {"deleted": True}
 
@@ -213,6 +242,72 @@ def create_app(settings=None):
             raise HTTPException(404, "会话不存在。")
         service.cancel(session_id)
         return {"cancelling": True}
+
+    # ---- 会话改动记录：清单 / 单文件内容与补丁 / 还原 ---------------------------------
+
+    def _changes_context(session_id):
+        """文件与还原接口共用的校验：404 会话不存在；409 改动记录不可用（带原因）。"""
+        session = service.store.get(session_id)
+        if session is None:
+            raise HTTPException(404, "会话不存在。")
+        record = session.get("changes") or {}
+        before, after = record.get("before"), record.get("after")
+        if not (before and after):
+            raise HTTPException(409, f"改动记录不可用（原因：{record.get('reason') or '未知'}）。")
+        tracker = service.open_tracker(session["workspace"], session_id)
+        if tracker is None:
+            raise HTTPException(409, "改动记录不可用（原因：git_error）。")
+        return before, after, tracker
+
+    @app.get("/api/sessions/{session_id}/changes")
+    def session_changes(session_id: str):
+        """整个会话到目前为止的改动清单；available 由 before/after 句柄都存在推出。"""
+        try:
+            return service.changes_summary(session_id)
+        except KeyError:
+            raise HTTPException(404, "会话不存在。")
+
+    @app.get("/api/sessions/{session_id}/changes/file")
+    def session_changes_file(session_id: str, path: str):
+        """改动清单里单个文件的改前/改后文本与统一补丁；二进制只给 binary 标记。"""
+        posix = path.replace("\\", "/")
+        before, after, tracker = _changes_context(session_id)
+        try:
+            items = tracker.changes(before, after)
+            status = next((item["status"] for item in items if item["path"] == posix), None)
+            if status is None:
+                raise HTTPException(404, "路径不在改动清单里。")
+            side_before = _read_side(tracker, before, posix)
+            side_after = _read_side(tracker, after, posix)
+            patch = tracker.patch(before, after, paths=[posix])
+        except ChangeTrackingError as error:
+            raise HTTPException(409, f"改动记录不可用（原因：{error}）。")
+        binary = side_before[0] or side_after[0]
+        before_text, after_text = side_before[1], side_after[1]
+        before_truncated, after_truncated = side_before[2], side_after[2]
+        if binary:  # 二进制文件不给文本（一侧是二进制就整体按二进制处理）
+            before_text = after_text = None
+            before_truncated = after_truncated = False
+        patch_truncated = len(patch) > CHANGES_PATCH_LIMIT
+        return {"path": posix, "status": status, "binary": binary,
+                "before_text": before_text, "after_text": after_text,
+                "before_truncated": before_truncated, "after_truncated": after_truncated,
+                "patch": patch[:CHANGES_PATCH_LIMIT] if patch_truncated else patch,
+                "patch_truncated": patch_truncated}
+
+    @app.post("/api/sessions/{session_id}/changes/restore")
+    def session_changes_restore(session_id: str, body: RestoreBody):
+        """把改动还原成会话开始前的样子；覆盖当前内容、不可撤销，接口不做二次确认。"""
+        if not body.all and not any(path.strip() for path in body.paths):
+            raise HTTPException(400, "请给出要还原的路径（paths），或 all=true 全部还原。")
+        try:
+            return service.restore_changes(session_id, paths=body.paths, restore_all=body.all)
+        except KeyError:
+            raise HTTPException(404, "会话不存在。")
+        except ChangeTrackingError as error:  # 模块的拒绝原因原样带回；一个文件都没动
+            raise HTTPException(400, str(error))
+        except ValueError as error:  # 会话还在运行 / 改动记录不可用
+            raise HTTPException(409, str(error))
 
     @app.get("/api/model")
     def model_get():

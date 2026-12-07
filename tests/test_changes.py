@@ -312,3 +312,77 @@ def test_snapshot_timeout_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(tracker, "_run", slow_run)
     assert tracker.snapshot("A") is None
     assert tracker.last_reason == "timeout"
+
+
+def test_child_env_strips_all_git_vars(tmp_path, monkeypatch):
+    """H1：环境里所有 GIT_* 变量都被删掉——环境式配置（GIT_CONFIG_*）优先级
+    高于仓库本地配置，不删会让 commit.gpgsign 之类注入压过确定性配置。"""
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "commit.gpgsign")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    from easycode.changes import _child_env
+    assert not [key for key in _child_env() if key.startswith("GIT_")]
+    tracker = make_tracker(tmp_path)  # 构造与快照都带着这组污染环境跑
+    wf(tracker.workspace, "a.txt", b"a\n")
+    assert tracker.snapshot("A") is not None  # gpg 注入不再让提交失败
+    assert tracker.last_reason is None
+
+
+def test_snapshot_git_error_does_not_raise(tmp_path, monkeypatch):
+    """H2：git 命令失败降级为 None（last_reason=git_error，last_error ≤200 字符），不抛业务异常。"""
+    tracker = make_tracker(tmp_path)
+    wf(tracker.workspace, "a.txt", b"a\n")
+
+    def broken_run(args, *, timeout=None, check=True, work_tree=True):
+        raise ChangeTrackingError("git commit 失败（退出码 128）: " + "x" * 500)
+
+    monkeypatch.setattr(tracker, "_run", broken_run)
+    assert tracker.snapshot("A") is None
+    assert tracker.last_reason == "git_error"
+    assert tracker.last_error is not None
+    assert len(tracker.last_error) == 200  # 500 字符的长错误被截断到上限
+    assert tracker.last_error.startswith("git commit 失败")
+
+
+def test_snapshot_resets_reason_and_error(tmp_path):
+    """H2 补充：上次失败的 reason/last_error 不残留到下一次成功的快照。"""
+    tracker = make_tracker(tmp_path, max_files=1)
+    wf(tracker.workspace, "a.txt", b"a\n")
+    wf(tracker.workspace, "b.txt", b"b\n")
+    assert tracker.snapshot("A") is None and tracker.last_reason == "too_many_files"
+    ok = ChangeTracker(tracker.workspace, tracker.git_dir, max_files=10)
+    handle = ok.snapshot("B")
+    assert handle
+    assert ok.last_reason is None and ok.last_error is None
+
+
+def test_repo_construction_runs_git_only_when_needed(tmp_path, monkeypatch):
+    """H3：同一个 git_dir 第二次构造不再跑十几条 git config（_run ≤2 次）；
+    配置文件被人为删掉后再次构造能自动补回，快照照常可用。"""
+    first = make_tracker(tmp_path)
+    wf(first.workspace, "a.txt", b"a\n")
+    assert first.snapshot("A") is not None
+
+    calls: list[list[str]] = []
+    original = ChangeTracker._run
+
+    def counting_run(self, args, *, timeout=None, check=True, work_tree=True):
+        calls.append(args)
+        return original(self, args, timeout=timeout, check=check, work_tree=work_tree)
+
+    monkeypatch.setattr(ChangeTracker, "_run", counting_run)
+    second = make_tracker(tmp_path)
+    assert len(calls) <= 2  # 配置还在：零条 git config，至多剩廉价检查
+    assert second.snapshot("B") is not None
+    config_text = (first.git_dir / "config").read_text(encoding="utf-8")
+    assert "name = easycode" in config_text  # git 写的是 [user] 分节形式
+
+    # 删掉配置文件与 exclude，再构造：自动补回，快照功能不受影响
+    calls.clear()
+    (first.git_dir / "config").unlink()
+    (first.git_dir / "exclude").unlink()
+    third = make_tracker(tmp_path)
+    assert "name = easycode" in (first.git_dir / "config").read_text(encoding="utf-8")
+    assert (first.git_dir / "exclude").exists()
+    assert third.snapshot("C") is not None

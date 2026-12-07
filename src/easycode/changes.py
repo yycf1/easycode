@@ -6,8 +6,10 @@
 清掉；清单就是两次快照树之间的差异，会话开始前用户已有的未提交改动不会混进来。
 
 关键约束：用户工作区自己可能就是一个 git 仓库，本模块绝不能碰它的 .git——
-所有命令都显式给出 --git-dir/--work-tree，并从子进程环境里**删除**（而不是
-置空）继承的 GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE；确定性配置全部落在快照
+所有命令都显式给出 --git-dir/--work-tree，并从子进程环境里**删除全部**以
+GIT_ 开头的环境变量（GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE 之外还有
+GIT_CONFIG_COUNT 等，环境式配置的优先级高于仓库本地配置，不删会把
+commit.gpgsign 之类的注入压过本地确定性配置）；确定性配置全部落在快照
 仓库本地，压过全局配置。另在 <git_dir>/info/attributes 写入 `* -text -filter
 -eol`（优先级最高），关掉行尾转换与 smudge/clean 过滤器，保证内容按字节
 原样存取，CRLF 文件还原后仍是 CRLF，也不会被 LFS 之类改写。
@@ -45,12 +47,12 @@ class ChangeTrackingError(RuntimeError):
 
 
 def _child_env() -> dict[str, str]:
-    # git 靠 GIT_DIR 等环境变量定位仓库；继承下来的值（哪怕是空串）都会把命令
-    # 引到别的仓库上，必须从子进程环境里删掉，只靠命令行参数显式指定。
-    env = dict(os.environ)
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        env.pop(key, None)
-    return env
+    # git 靠 GIT_* 环境变量定位仓库、注入配置，且环境式配置的优先级**高于**
+    # 仓库本地配置：继承下来的 GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE 会把命令
+    # 引到别的仓库上（哪怕是空串），GIT_CONFIG_COUNT/GIT_CONFIG_KEY_0/... 能把
+    # commit.gpgsign 之类注入压过本地的确定性配置。本模块只做本地操作，不需要
+    # 任何 GIT_*，全部删掉，只靠命令行参数显式指定。
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
 def _posix(path: str) -> str:
@@ -67,6 +69,7 @@ class ChangeTracker:
         self.max_files = max_files
         self.timeout = timeout
         self.last_reason: str | None = None  # 上一次 snapshot 不可用时其原因
+        self.last_error: str | None = None   # git_error 时的一句简短错误文本（≤200 字符）
         self._git_exe = shutil.which("git")
         self.available: bool = self._git_exe is not None
         if self.available:
@@ -94,11 +97,33 @@ class ChangeTracker:
         return proc
 
     def _ensure_repo(self) -> None:
-        """git_dir 不存在（或还不是仓库）就初始化裸仓库；配置全部写本地，压过全局配置。"""
-        self.git_dir.mkdir(parents=True, exist_ok=True)
+        """git_dir 不存在（或还不是仓库）就初始化裸仓库并写入全部本地配置。
+
+        已初始化过的仓库只做一次廉价检查（读 config 文本确认关键配置还在），
+        缺了才重写——避免每次构造都跑十几条 `git config` 并重写两个文件。
+        """
         if not (self.git_dir / "HEAD").exists():
+            self.git_dir.mkdir(parents=True, exist_ok=True)
             self._run(["init", "--bare", "--quiet"], work_tree=False)
-        self._run(["symbolic-ref", "HEAD", SNAPSHOT_BRANCH])
+            self._run(["symbolic-ref", "HEAD", SNAPSHOT_BRANCH])
+            self._write_config()
+            return
+        try:
+            config = (self.git_dir / "config").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            config = ""
+        # git 把配置写成分节形式（[user] 下 name = easycode），逐行归一化后比对
+        lines = {line.strip() for line in config.splitlines()}
+        if "name = easycode" not in lines or "email = easycode@local" not in lines:
+            self._write_config()  # 配置被人为删坏：补回全部确定性配置
+        exclude = self.git_dir / "exclude"
+        attributes = self.git_dir / "info" / "attributes"
+        if not exclude.exists() or not attributes.exists():  # 纯文件写入，不耗 git 子进程
+            self._write_side_files()
+
+    def _write_config(self) -> None:
+        """确定性配置全部写快照仓库本地，压过全局配置（含环境式注入——环境变量
+        已在 _child_env 删掉，本地配置因此是最终生效的那层）。"""
         settings = {
             "core.autocrlf": "false",        # 进出都不做行尾转换，内容按字节存取
             "gc.auto": "0",                  # 快照历史不能被自动 gc 动
@@ -113,6 +138,9 @@ class ChangeTracker:
         }
         for key, value in settings.items():
             self._run(["config", key, value])
+        self._write_side_files()
+
+    def _write_side_files(self) -> None:
         (self.git_dir / "exclude").write_text("\n".join(BUILTIN_EXCLUDES) + "\n", encoding="utf-8")
         info = self.git_dir / "info"
         info.mkdir(exist_ok=True)
@@ -127,8 +155,14 @@ class ChangeTracker:
     # ---- 快照与查询 ---------------------------------------------------------
 
     def snapshot(self, label: str = "") -> str | None:
-        """给整个工作区拍快照，成功返回 commit 对象号；不可用/超限/超时返回 None 并写 last_reason。"""
+        """给整个工作区拍快照，成功返回 commit 对象号；失败一律返回 None 不抛异常。
+
+        last_reason 记录原因：git_not_found / too_many_files / timeout / git_error；
+        git_error 时 last_error 里另存一句截断到 200 字符的错误文本。只在编程
+        错误（参数/状态不对）时才抛异常。
+        """
         self.last_reason = None
+        self.last_error = None
         if not self.available:
             self.last_reason = "git_not_found"
             return None
@@ -145,6 +179,10 @@ class ChangeTracker:
             return self._run(["rev-parse", "HEAD"], timeout=self._remaining(deadline)).stdout.decode().strip()
         except subprocess.TimeoutExpired:
             self.last_reason = "timeout"
+            return None
+        except ChangeTrackingError as error:  # git 层失败（含环境注入的配置问题）：降级不可用
+            self.last_reason = "git_error"
+            self.last_error = str(error)[:200]
             return None
 
     def changes(self, before: str, after: str) -> list[dict]:

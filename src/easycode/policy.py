@@ -10,9 +10,13 @@
    超时按拒绝处理（宁可让 agent 换个做法，也不替用户按下破坏性回车）。
    命令先按引号拆分：引号外没有解释器入口（python/bash/ssh/eval/xargs…）时，引号内
    只是普通文字（`echo "rm -rf /"` 不该弹卡）；有入口才递归进引号里查（最多 3 层，
-   `python -c 'os.system("rm -rf build")'` 这类套壳藏不住）。heredoc 的引导行有入口
+   `python -c 'os.system("rm -rf build")'` 这类套壳藏不住）。加引号的路径同理不在段里，
+   `git checkout -- "."` 这类整棵工作区写法按原文补一条窄规则。heredoc 的引导行有入口
    时，正文也按引号内代码查。`--force-with-lease` 是带保险的强推，单独使用放行；
    和 `--force` / `-f` 混用仍拦（先把 lease 形式从段里剔除，再查剩余的强推标记）。
+   下载即执行不止 `curl | sh`：管道右侧是**裸解释器**（python/perl/ruby/node 不带参数，
+   标准输入会被当程序跑）或 PowerShell 的 `irm/iwr | iex` 同样拦；带参数的解释器
+   （`python -m json.tool`）是把下载内容当数据，放行。
 3. diff 边界——每轮把实际写过的路径与允许集合比对，越界进 `diff_summary` 标红。
 
 注意：策略是"减小误伤"，不是沙箱。真隔离靠 containers（runners.py），这两层不互相
@@ -75,6 +79,18 @@ DANGEROUS = (
     (re.compile(r"\bshutdown\b|\breboot\b", re.I), "关机/重启"),
 )
 
+# 路径加引号的整棵工作区丢弃（`git checkout -- "."`）：引号拆分后 `.` 从段里消失了，
+# 所以在原文上补一条窄规则——引号里恰好是 `.`/`./`/`.\`/`:/` 才拦，单文件路径放行。
+_QUOTED_DOT_RE = re.compile(
+    r"\bgit\s+(?:checkout|restore)\b[^;&|\n]*[\"']\s*(?:\./|\.\\|:/|\.)\s*[\"']", re.I)
+
+# 管道右侧的"裸解释器"：python/python3/perl/ruby/node 不带任何参数时会把标准输入
+# 当程序执行——下载内容直接被运行；带参数（-m/-c/脚本名）是把下载内容当数据处理，
+# 放行。sh 家族的 `| sh`、`| bash -s` 仍由上面 DANGEROUS 的老规则拦。
+_BARE_INTERP_RE = re.compile(
+    r"^\s*(?:sudo\s+)?(?:python3?|perl|ruby|node)\s*(?:$|[;&])", re.I)
+_DOWNLOAD_RE = re.compile(r"(?<![\w.-])(?:curl|wget)(?![\w-])", re.I)
+
 # 只在引号内的代码里认的破坏标记（引号外是文字，不查）。
 _QUOTED_CODE_MARKERS = (
     (re.compile(r"\brmtree\s*\(", re.I), "引号内代码递归删除"),
@@ -130,7 +146,8 @@ def _git_reason(segment) -> str:
     `--force-with-lease` 先剔除再判，同段混用不漏。小写 -d / --delete 是删远端分支；
     --mirror 会强推并删掉远端多余引用。branch 是 --delete+--force 组合或 -D；
     clean 必须带 --force / -f（-n 是预演，放行）；checkout/restore 的路径是
-    `.`、`./`、`:/` 时整棵工作区被丢弃，单文件路径放行。
+    `.`、`./`、`:/` 时整棵工作区被丢弃，单文件路径放行（加引号的 `"."` 拆引号后
+    不在段里，由 guard_command 对原文补一条窄规则，见 _QUOTED_DOT_RE）。
     """
     for part in re.split(_SEGMENT_SPLIT, segment):
         low = part.lower()
@@ -181,7 +198,15 @@ def _segment_reason(segment, from_quote: bool) -> str:
         # find 批量删除
         (re.compile(r"\bfind\b[^;&|\n]*-delete\b", re.I), "批量删除文件"),
         (re.compile(r"\bfind\b[^;&|\n]*-exec(?:dir)?\s+['\"]?\s*rm\b", re.I), "批量删除文件"),
+        # PowerShell 下载即执行：下载 cmdlet 管给 iex / 包进 iex / WebClient 下载后 iex
+        (re.compile(r"\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^;\n]*"
+                    r"\|\s*(?:iex|invoke-expression)\b", re.I), "下载即执行"),
+        (re.compile(r"\b(?:iex|invoke-expression)\b[^;\n]*"
+                    r"\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b", re.I), "下载即执行"),
+        (re.compile(r"\b(?:iex|invoke-expression)\b[^;\n]*\bDownloadString\b", re.I), "下载即执行"),
     ]
+    if _pipe_download_exec(segment):
+        return "下载即执行"
     for pattern, reason in rules:
         if pattern.search(segment):
             return reason
@@ -193,6 +218,13 @@ def _segment_reason(segment, from_quote: bool) -> str:
             if pattern.search(segment):
                 return reason
     return ""
+
+
+def _pipe_download_exec(segment) -> bool:
+    """`curl/wget ... | 裸解释器`（不带任何参数）：下载的内容被当程序执行。"""
+    pieces = segment.split("|")
+    return any(_DOWNLOAD_RE.search(left) and _BARE_INTERP_RE.match(right)
+               for left, right in zip(pieces, pieces[1:]))
 
 
 def _eval_fetch(segment) -> bool:
@@ -316,6 +348,10 @@ def guard_command(command) -> tuple[str, str]:
             reason = _segment_reason(body, from_quote=True)
             if reason:
                 return "need_confirm", reason
+    # 引号里的整棵工作区路径（`git checkout -- "."`）：引号拆分后 `.` 不在任何段里，
+    # 在原文上按窄规则补查（见 _QUOTED_DOT_RE）。
+    if _QUOTED_DOT_RE.search(text):
+        return "need_confirm", "丢弃整个工作区改动"
     eval_seen = any(_INTERPRETER_RE.search(segment) for segment, _ in targets)
     if eval_seen and _eval_fetch(text):
         return "need_confirm", "下载即执行"

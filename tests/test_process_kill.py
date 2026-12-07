@@ -5,6 +5,10 @@
 （要确认是我们那条命令），只查命令行也不够（裸数字会撞上无关进程的参数）。
 Git Bash/MSYS 派生的后代不在 Windows 父子链上，只能这样从外部确认。清理一律按
 查到的 PID 精确 taskkill，绝不按映像名全杀（机器上还有别的进程在跑）。
+
+正常结束路径不碰作业：EasyCode 不主动收尾后台进程（K4 用 monkeypatch 计数断言，
+不做时序探测）。Git Bash 下命令返回后 `&` 留下的后台进程约半秒内自行结束——这是
+Git Bash 自身的行为，与作业对象无关，别指望 `&` 让服务常驻。
 """
 import ctypes
 import os
@@ -62,15 +66,6 @@ def _wait_no_marker(marker, image, grace_seconds=6.0):
     deadline = time.monotonic() + grace_seconds
     found = _find_marker_processes(marker, image)
     while found and time.monotonic() < deadline:
-        time.sleep(0.5)
-        found = _find_marker_processes(marker, image)
-    return found
-
-
-def _wait_marker_present(marker, image, grace_seconds=6.0):
-    deadline = time.monotonic() + grace_seconds
-    found = _find_marker_processes(marker, image)
-    while not found and time.monotonic() < deadline:
         time.sleep(0.5)
         found = _find_marker_processes(marker, image)
     return found
@@ -147,17 +142,31 @@ def test_timeout_kills_python_with_ping_grandchild(tmp_path):
     _assert_no_marker(marker, "ping.exe")
 
 
-def test_normal_exit_keeps_background_sleep_alive(tmp_path):
-    """K4：`sleep N & echo started` 正常返回后，后台 sleep 必须继续活着（随后按 PID 精确清掉）。"""
+def test_normal_exit_does_not_call_cleanup(tmp_path, monkeypatch):
+    """K4：命令正常结束时，作业收尾函数一次都不被调用——EasyCode 不动正常退出的命令。
+
+    旧版这里用 CIM 轮询断言「`&` 留下的后台 sleep 仍在运行」，但 Git Bash 在命令返回
+    后约半秒内就会结束这些后台进程（不经 EasyCode 直接启动 bash 也是同样表现，与作业
+    对象无关），靠时序判断存活在 CI 上偶发失败。改为确定性断言：正常结束路径不触碰
+    作业（既不终止也不查询）。本用例同时是 Git Bash 冒烟：命令经 Git Bash 执行、
+    退出码 0。在本机后端里不要指望用 `&` 让服务常驻（见 docs/本机运行方式.md）。
+    """
     _require_git_bash()
-    marker = _next_marker()
-    result = LocalRunner(allowed=True).run_command(tmp_path, f"sleep {marker} & echo started", 30)
-    assert result["exit_code"] == 0 and "started" in result["stdout"]
-    found = _wait_marker_present(marker, "sleep.exe")
-    assert found, f"正常结束后标记 {marker} 的后台 sleep 应继续运行（作业被误杀？）"
-    for line in found:
-        _kill_by_pid(line)
-    assert _wait_no_marker(marker, "sleep.exe") == []
+    calls = {"kill": 0, "count": 0}
+
+    def count_kill_calls(job, exit_code=1):
+        calls["kill"] += 1
+
+    def count_probe_calls(job):
+        calls["count"] += 1
+        return 0
+
+    monkeypatch.setattr(runners, "_nt_kill_job", count_kill_calls)
+    monkeypatch.setattr(runners, "_nt_job_process_count", count_probe_calls)
+    result = LocalRunner(allowed=True).run_command(tmp_path, "echo done", 30)
+    assert result["exit_code"] == 0 and "done" in result["stdout"]
+    assert result["shell"] == "bash" and result["kill_mode"] == "job"
+    assert calls == {"kill": 0, "count": 0}
 
 
 def test_job_assignment_failure_degrades_to_taskkill(tmp_path, monkeypatch):

@@ -94,4 +94,4 @@ MCP、子代理、内置 todo/plan、后台任务管理、会话分支树；记�
 uv run pytest -q
 ```
 
-88 项（循环/协议/工具/会话/续跑/导出/模型设置/会话重命名 + 引擎 runner/storage/牌价 + 上下文压缩 8 项 / 记忆 9 项 / 权限与确认 8 项 / 曲线脚本 3 项）；`ruff check`、`node --check` 通过。docker roundtrip 与"取消不留容器"两条用例在本机 Docker 引擎可用时自动启用，CI 的 docker 作业会构建 `easycode-python:latest` 镜像并运行它们。
+88 项（循环/协议/工具/会话/续跑/导出/模型设置/会话重命名 + 引擎 runner/storage/牌价 + 上下文压缩 8 项 / 记忆 9 项 / 权限与确认 8 项 / 曲线脚本 3 项）；`ruff check`、`node --check` 通过。docker roundtrip 与"取消不留容器"两条用例在 Docker 引擎可用且 `easycode-python:latest` 镜像已构建时自动启用（运行参数是 `--pull never`，不现拉镜像），CI 的 docker 作业会构建镜像并运行它们。

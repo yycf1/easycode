@@ -9,6 +9,9 @@
 - **steering**：agent 运行中随时插话，消息排队，当前工具轮结束、下一次模型调用前自动注入（turn 边界，pi 语义）；停止会话会一并清空队列。
 - **continue**：会话结束后在同一会话继续追加指令，完整上下文保留（round+1，预算沿用）；中断会话续跑时自动补齐协议序列。
 - **沙箱 bash**：默认 Docker 一次性加固容器（断网、非 root、系统层只读、CPU/内存/进程数受限）；可信目录可切本机直跑。这是相对 pi 默认 YOLO 的刻意差异——pi 作者的建议是"不放心就进容器"，我们直接把容器做成了默认项。
+- **分层上下文压缩**（`context.py`）：工具输出超长先保头尾抽关键行（L1），同轮多结果压到 400 字内附退出码汇总（L2），历史步整步折叠成一行摘要（L3）。30 步任务实测 21.5 万字符 → 1.3 万字符，token 增长由线性转为有界。折叠只按整步做，每次结果都过协议自检，坏协议自动退回原文。
+- **会话记忆沉淀**（`memory.py`）：会话进入终态后自动提炼 3-5 条经验（场景/做法/结论/证据），按「全局 + 项目」两层存成 markdown；下次同类任务按 2-gram 重合度召回 top3 注入系统提示。同一键覆盖写、旧条目进归档，提炼失败静默不影响终态。
+- **权限与安全校验**（`policy.py`）：`tests/**`、`pyproject.toml`、`.github/**`、`.env*`、`.git/**` 默认只读，拒写把理由回喂给模型自纠；`rm -rf` / 强推 / `chmod 777` / `curl | sh` 这类命令转人工确认（工作台弹卡，60 秒不选按拒绝），每轮结束按实际写过的路径做 diff 边界校验。
 - **AGENTS.md**：全局 `~/.easycode/AGENTS.md` → 项目 `工作区/AGENTS.md` 逐层追加进系统提示；系统提示本体保持 <1000 tokens 的极简。
 
 ## 快速运行
@@ -31,22 +34,59 @@ uv run easycode run "只读检查这个目录" --cwd . --backend local --tools r
 
 模型配置：`.env` 里填 `EASYCODE_MODEL / EASYCODE_BASE_URL / EASYCODE_API_KEY`（任何 OpenAI 兼容 Chat Completions 接口，要求支持原生 tool calling）。
 
+两个可选开关：
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `EASYCODE_CONTEXT_BUDGET` | `16000` | 上下文预算（估算 token，低于 2000 按 2000 处理）；超预算就折叠更早的步 |
+| `EASYCODE_MEMORY` | `1` | 关掉（`0`）就不做终态提炼、也不召回记忆——只想要纯 loop 时用 |
+
+## 上下文成本曲线
+
+`context_stats` / `usage` / `context_compact` 都落在事件流里，脚本直接读库出曲线（不重新调模型）：
+
+```powershell
+uv run python scripts/token_curve.py --list                      # 最近会话
+uv run python scripts/token_curve.py --session <id> --out curve.csv
+```
+
+CSV 逐轮给出：上下文字符数与估算 token、prompt/completion token 增量（累计快照差分）、折叠步数、命中的压缩层级。
+
 ## 架构
 
 三层分包，与 pi-mono 一一对应：
 
-| pi 包 | EasyCode | 内容 |
+| pi | EasyCode | 内容 |
 |---|---|---|
 | pi-ai | `src/easycode/providers/` | OpenAI 兼容客户端：原生 tool_calls（流式参数拼装）、取消返回部分结果、错误不携带供应商正文、token/费用尽力估算 |
 | pi-agent-core | `src/easycode/core/` | 手写极简循环 + 事件外发 + steering 注入 + 显式预算保险丝（steps/cost/seconds，默认宽松） |
 | pi-coding-agent | `src/easycode/tools/` `session.py` `prompt.py` `cli.py` | 四工具 + 会话存储（SQLite 事件流，SSE 断线续传）+ AGENTS.md + run/serve CLI |
-| pi-web-ui | `src/easycode/web/` | chat-first 工作台（无框架无构建，纯函数渲染 `render.js` 与编排 `app.js` 分离）：亮暗双主题（三态切换/防闪白）、手写语法高亮（py/js/json/bash/html/css/yaml/diff）、流式 markdown、可折叠工具块 + 行级/词级 diff、插话排队泡、会话搜索/行内重命名、用量明细（逐轮 tokens/成本/步数进度）、SSE 断线指示、Toast |
+| （本仓新增）上下文与权限 | `src/easycode/context.py` `memory.py` `policy.py` | 分层压缩 / 记忆沉淀 / 写保护与确认——都是纯函数 + 一个接入点，不依赖框架 |
+| pi-web-ui | `src/easycode/web/` | chat-first 工作台（无框架无构建，纯函数渲染 `render.js` 与编排 `app.js` 分离）：亮暗双主题（三态切换/防闪白）、手写语法高亮（py/js/json/bash/html/css/yaml/diff）、流式 markdown、可折叠工具块 + 行级/词级 diff、插话排队泡、危险命令确认卡、压缩/记忆细线提示、会话搜索/行内重命名、用量明细（逐轮 tokens/成本/步数进度）、SSE 断线指示、Toast |
 
 引擎层（加固 Docker runner、SQLite 会话存储与 steering 原语、供应商牌价表）与 agent 层同仓维护，全部落在 `src/easycode` 一个包里，没有额外依赖或外部服务。
 
+## 沙箱参数（`runners.DockerRunner.command_run`）
+
+每条 bash 命令一个一次性容器，跑完即 `--rm`；超时或取消会 `taskkill /T`（Windows）或 `killpg`（POSIX）打断整棵进程树，再 `docker rm -f` 兜底。
+
+| 参数 | 取值 | 为什么 |
+|---|---|---|
+| `--network` | `none` | 断网：模型不能顺手 `pip install` 或把代码传出去 |
+| `--read-only` | 开 | 容器根文件系统只读；工作目录是 bind mount，保持可写 |
+| `--cap-drop` | `ALL` | 丢掉全部 capability |
+| `--security-opt` | `no-new-privileges` | 禁止提权 |
+| `--user` | `10001:10001` | 非 root；Windows/9p 上实测写入正常落在宿主机 |
+| `--cpus` / `--memory` | `1` / `512m` | 一条死循环命令不能拖垮机器 |
+| `--pids-limit` | `64` | 挡住 fork 炸弹式的进程爆炸 |
+| `--tmpfs /tmp` | `rw,noexec,nosuid,size=64m` | 需要临时空间，但不给可执行权限 |
+| `--env` | `PYTHONDONTWRITEBYTECODE=1` | 不让容器往挂载目录里写 `__pycache__` |
+
+本机直跑（`--backend local`）必须显式选择，且会过滤掉环境变量里名字含 `KEY / TOKEN / SECRET / PASSWORD` 的项——它不是隔离，只是"在你自己机器上跑"。
+
 ## 明确不做（与 pi 同款取舍）
 
-MCP、子代理、内置 todo/plan、后台任务管理、会话分支树与自动压缩（backlog）——"if I don't need it, it won't be built"。
+MCP、子代理、内置 todo/plan、后台任务管理、会话分支树；记忆也不用向量库（2-gram 重合 + 覆盖写就够，不引依赖）——"if I don't need it, it won't be built"。
 
 ## 测试
 
@@ -54,4 +94,4 @@ MCP、子代理、内置 todo/plan、后台任务管理、会话分支树与自�
 uv run pytest -q
 ```
 
-EasyCode 57 项（循环/协议/工具/会话/续跑/导出/模型设置/会话重命名 + 引擎 runner/storage/牌价）；`ruff check`、`node --check` 通过。docker roundtrip 用例在本机 Docker 引擎可用时自动启用，CI 的 docker 作业会构建 `easycode-python:latest` 镜像并运行它们。
+88 项（循环/协议/工具/会话/续跑/导出/模型设置/会话重命名 + 引擎 runner/storage/牌价 + 上下文压缩 8 项 / 记忆 9 项 / 权限与确认 8 项 / 曲线脚本 3 项）；`ruff check`、`node --check` 通过。docker roundtrip 与"取消不留容器"两条用例在本机 Docker 引擎可用时自动启用，CI 的 docker 作业会构建 `easycode-python:latest` 镜像并运行它们。

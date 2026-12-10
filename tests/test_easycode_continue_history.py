@@ -1,8 +1,7 @@
 """批次 1b：续跑重建必须带上每一轮的用户指令，且消息序列对兼容端合法。
 
-监督者实测坐实的缺陷：_rebuild_messages 只认 assistant_message / tool_result /
-steer_applied，continue 每轮记下的 user_message 事件在下一轮重建时被丢掉——
-第 3 轮起模型看不到上一轮用户说过什么。这里用脚本化模型客户端逐轮断言
+回归背景：continue 每轮记下的 user_message 事件，重建时也要原样带给模型——
+第 3 轮起模型能看到之前每一轮用户说过什么。这里用脚本化模型客户端逐轮断言
 模型实际收到的消息（D1–D5），并直接调 _distill 断言记忆提炼拿到全部事件（D7）。
 """
 import json

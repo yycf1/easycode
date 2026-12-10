@@ -3,7 +3,7 @@
 策略只是"减小误伤"，不是沙箱：真的隔离在容器里（runners.py）。这里的每一条都
 要能被模型读成一句能自纠的话——拒写不是崩溃，是换条路走的提示。
 
-判定表按监督者给的命令清单逐条编码；只读名单按路径结构验证。
+判定表按固定命令清单逐条编码；只读名单按路径结构验证。
 """
 import json
 import threading
@@ -205,7 +205,7 @@ def test_decision_table_allow(command):
 
 
 def test_print_rm_rf_is_a_documented_false_positive():
-    # python -c "print('rm -rf')" 是可接受的误报：引号外有 python，就按引号内文本判
+    # python -c "print('rm -rf')" 属宁严勿漏：引号外有 python，就按引号内文本判
     assert policy.guard_command("python -c \"print('rm -rf')\"")[0] in {"allow", "need_confirm"}
 
 

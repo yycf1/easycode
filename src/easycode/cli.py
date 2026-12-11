@@ -138,7 +138,7 @@ def _ensure_utf8_stdio():
     """把 stdout/stderr 重配成 UTF-8（errors=replace），任何控制台代码页都不崩。
 
     西文 Windows 的 ANSI 代码页是 cp1252 之类：argparse/doctor 的中文帮助文案
-    一打印就 UnicodeEncodeError 直接退出（产品缺陷，任何西文 Windows 用户可复现）。
+    不做这层重配就会触发 UnicodeEncodeError；出口统一 UTF-8 后任何代码页都可用。
     Python 3.7+ 的 TextIOWrapper.reconfigure 就地改编码即可；流可能为 None
     （pythonw、已分离进程）或没有 reconfigure（被换成的非文件流对象），跳过；
     已关闭的流 reconfigure 会抛 ValueError，也按"不帮它"处理。

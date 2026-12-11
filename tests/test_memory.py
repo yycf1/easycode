@@ -23,7 +23,7 @@ def sample_entry(title="统一后端选择", action="在 runners.make_runner 里
     return Entry(title=title, scene="新增执行后端", action=action, conclusion=conclusion, evidence="s1#12")
 
 
-# 真实提炼产物（监督者实测拿到的 4 条），作为召回回归的固定夹具
+# 真实提炼产物（4 条），作为召回回归的固定夹具
 REAL_ENTRIES_MARKDOWN = """## 强推命令被拒
 - 场景：用户要求执行 git push --force 但被策略拦截
 - 做法：不要原样重试；说明命令未执行、无退出码，并改用安全推送或先取得用户确认。
